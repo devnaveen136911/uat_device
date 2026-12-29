@@ -101,6 +101,9 @@ const schema = z.object({
   SMTP_USER: z.string().optional().default(''),
   SMTP_PASS: z.string().optional().default(''),
   SMTP_FROM: z.string().optional().default(''),
+
+  // Webhook HMAC verification
+  WEBHOOK_SECRET: z.string().optional().default(''),
 });
 
 const parsed = schema.parse(process.env);

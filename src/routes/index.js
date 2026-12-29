@@ -9,6 +9,8 @@ import notificationsRoutes from './notifications.routes.js';
 import { productsRouter, schemesRouter } from './products.routes.js';
 import { geoRouter, ifscRouter, onboardingRouter } from './onboarding.routes.js';
 import loansRoutes from './loans.routes.js';
+import ticketsRoutes from './tickets.routes.js';
+import webhooksRoutes from './webhooks.routes.js';
 
 const router = Router();
 
@@ -25,7 +27,7 @@ router.use('/onboarding', onboardingRouter);
 router.use('/ifsc', ifscRouter);
 router.use('/geo', geoRouter);
 router.use('/loans', loansRoutes);
-
-// Phase 13 mounts /tickets and /webhooks here
+router.use('/tickets', ticketsRoutes);
+router.use('/webhooks', webhooksRoutes);
 
 export default router;

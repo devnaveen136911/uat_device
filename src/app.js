@@ -15,6 +15,9 @@ export function createApp(options = {}) {
   if (options.tokenStateChecker) {
     app.locals.tokenStateChecker = options.tokenStateChecker;
   }
+  if (options.webhookSecret !== undefined) {
+    app.locals.webhookSecret = options.webhookSecret;
+  }
 
   app.use(helmet());
   app.use(
@@ -30,7 +33,16 @@ export function createApp(options = {}) {
   );
 
   app.use(requestId);
-  app.use(express.json({ limit: '100kb' }));
+  app.use(
+    express.json({
+      limit: '100kb',
+      verify: (req, _res, buf) => {
+        if (req.originalUrl?.startsWith('/api/v1/webhooks')) {
+          req.rawBody = buf.toString('utf8');
+        }
+      },
+    }),
+  );
   app.use('/api/v1', apiRateLimit, routes);
 
   app.use(notFound);

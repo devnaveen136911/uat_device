@@ -49,6 +49,10 @@ Spec: `plan/API_CONTRACT.md` · Failover design: `plan/VENDOR_FAILOVER_DESIGN.md
 - **Phase 12 (Onboarding, Loan & Credit):**
   - Onboarding: `GET/PATCH/DELETE /onboarding/draft` (strict §2 whitelist), email send/verify, GST/PAN/Aadhaar OTP+verify (fuzzy name match ≥ 80 else `manual_review_flag`), live selfie & photos, bank verify, submit, status, resubmit, activate (MPIN), agreement e-Sign, `GET /ifsc/:ifsc`, `GET /geo/reverse`.
   - Loans & credit: `POST/GET/PATCH /loans` (server-owned state machine, §6 whitelist, server-computed EMI), PAN, CKYC search/verify, DigiLocker start/status, Aadhaar OTP+verify, live selfie, `POST /loans/:fileNo/credit-check` (CRIF → CIBIL, 24 h cache, `dbo.credit_policy`, encrypted raw report), IMEI (Luhn + duplicate check), live photos, submit, TVR status, cancel (blocked after e-Sign), `dbo.loan_event` audit trail.
+- **Phase 13 (Documents, e-Sign, Mandate, Lock, Support, Webhooks):**
+  - Loan docs & closing: `GET /loans/:fileNo/documents`, `GET /loans/:fileNo/documents/:type/pdf` (real PDF via `pdfkit`), `POST /loans/:fileNo/esign`, `POST /loans/:fileNo/esign/verify`, `GET /loans/:fileNo/esign/:esignSessionId`, `POST /loans/:fileNo/mandate` (single active mandate per file), `GET /loans/:fileNo/mandate/:mandateId`, `POST /loans/:fileNo/lock`, `GET /loans/:fileNo/lock`.
+  - Support: `GET /tickets`, `GET /tickets/:id`, `POST /tickets` (JSON or multipart live photo), `POST /tickets/:id/messages`, `POST /tickets/:id/status`.
+  - Webhooks: `POST /webhooks/{digilocker/:vendor,esign/digio,mandate/digio,lock/rocketpay,sms/:vendor}` (HMAC signature check with `WEBHOOK_SECRET`, idempotent dedupe, fast 200 + background processing, late-event protection).
 
 ## Notes
 

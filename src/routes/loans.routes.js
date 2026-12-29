@@ -17,12 +17,25 @@ import {
   updateLoanFileFields,
 } from '../repositories/loanRepo.js';
 import {
+  createEsignSession,
   createKycSession,
+  getEsignSession,
   getKycSession,
   savePhotoMetadata,
   updateKycSessionStatus,
 } from '../repositories/onboardingRepo.js';
+import {
+  cancelPendingMandates,
+  createMandateRow,
+  getLockDeviceByFile,
+  getMandateRow,
+  markLockEnrolled,
+  updateLoanEsignSigned,
+  updateMandateStatusRow,
+  upsertLockDeviceRow,
+} from '../repositories/phase13Repo.js';
 import { getFileForRetailer, getProductById, listSchemes } from '../repositories/workspaceRepo.js';
+import { generateLoanPdfBuffer } from '../services/pdfDocs.js';
 import { savePhotoBuffer } from '../services/photoStore.js';
 import { makeUuid, sha256 } from '../utils/crypto.js';
 import { asyncHandler, sendFail, sendOk } from '../utils/envelope.js';
@@ -850,6 +863,317 @@ router.post(
       requestId: req.id,
     });
     return sendOk(res, { photoId: saved.photoId, url: saved.url }, 201);
+  }),
+);
+
+/** GET /api/v1/loans/:fileNo/documents (KFS, Sanction, Agreement) */
+router.get(
+  '/:fileNo/documents',
+  asyncHandler(async (req, res) => {
+    const row = await loadOwnedFile(req, res);
+    if (!row) return;
+    const signed = Boolean(row.esign_signed);
+    const docs = ['KFS', 'SANCTION', 'AGREEMENT'].map((type) => ({
+      docId: `${row.file_no}-${type.toLowerCase()}`,
+      type,
+      url: `/api/v1/loans/${encodeURIComponent(row.file_no)}/documents/${type}/pdf`,
+      signed,
+    }));
+    return sendOk(res, docs);
+  }),
+);
+
+/** GET /api/v1/loans/:fileNo/documents/:type/pdf */
+router.get(
+  '/:fileNo/documents/:type/pdf',
+  asyncHandler(async (req, res) => {
+    const row = await loadOwnedFile(req, res);
+    if (!row) return;
+    const type = String(req.params.type || '').toUpperCase();
+    if (!['KFS', 'SANCTION', 'AGREEMENT'].includes(type)) {
+      return sendFail(res, 404, 'NOT_FOUND', 'Document not found.', req);
+    }
+    const buf = await generateLoanPdfBuffer({ type, file: row });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${row.file_no}-${type}.pdf"`);
+    return res.status(200).send(buf);
+  }),
+);
+
+/** POST /api/v1/loans/:fileNo/esign */
+router.post(
+  '/:fileNo/esign',
+  idempotency({ required: true }),
+  asyncHandler(async (req, res) => {
+    const row = await loadOwnedFile(req, res);
+    if (!row) return;
+    if (!row.imei_verified) {
+      return sendFail(res, 409, 'STEP_NOT_ALLOWED', 'Verify IMEI before starting e-Sign.', req);
+    }
+
+    const result = await callVendor(
+      'esign.start',
+      { fileNo: row.file_no, customerName: row.customer_name },
+      { requestId: req.id, applicationId: row.file_no, idempotencyKey: req.get('Idempotency-Key') },
+    );
+    if (!result.ok) {
+      return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
+    }
+
+    const esignSessionId = result.data?.esignSessionId || `es_${makeUuid()}`;
+    await createEsignSession({
+      esignSessionId,
+      ownerType: 'LOAN',
+      ownerRef: row.file_no,
+      vendor: result.vendor,
+      vendorRef: result.vendorRef,
+      status: 'OTP_SENT',
+    });
+    await appendLoanEvent({
+      fileNo: row.file_no,
+      eventType: 'ESIGN_STARTED',
+      actorId: req.retailer.retailerCode,
+      details: { esignSessionId },
+      requestId: req.id,
+    });
+    return sendOk(res, { esignSessionId, status: result.data?.status || 'OTP_SENT' });
+  }),
+);
+
+/** POST /api/v1/loans/:fileNo/esign/verify */
+router.post(
+  '/:fileNo/esign/verify',
+  idempotency({ required: true }),
+  asyncHandler(async (req, res) => {
+    const row = await loadOwnedFile(req, res);
+    if (!row) return;
+    const esignSessionId = String(req.body?.esignSessionId || '').trim();
+    const otp = String(req.body?.otp || '').trim();
+    if (!esignSessionId || !/^\d{6}$/.test(otp)) {
+      return sendFail(res, 422, 'OTP_INVALID', 'Enter a valid 6-digit OTP.', req);
+    }
+    const sess = await getEsignSession(esignSessionId);
+    if (!sess || sess.owner_type !== 'LOAN' || String(sess.owner_ref) !== row.file_no) {
+      return sendFail(res, 404, 'NOT_FOUND', 'e-Sign session not found.', req);
+    }
+
+    const result = await callVendor(
+      'esign.verify',
+      { esignSessionId, otp },
+      { requestId: req.id, applicationId: row.file_no },
+    );
+    if (!result.ok) {
+      return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
+    }
+
+    const refId = result.data?.refId || `ESIGN_${esignSessionId}`;
+    const { signedAt } = await updateLoanEsignSigned({
+      fileNo: row.file_no,
+      esignSessionId,
+      refId,
+    });
+    await appendLoanEvent({
+      fileNo: row.file_no,
+      eventType: 'ESIGN_SIGNED',
+      actorId: req.retailer.retailerCode,
+      details: { esignSessionId, refId },
+      requestId: req.id,
+    });
+    return sendOk(res, { signed: true, signedAt: signedAt.toISOString(), refId });
+  }),
+);
+
+/** GET /api/v1/loans/:fileNo/esign/:esignSessionId */
+router.get(
+  '/:fileNo/esign/:esignSessionId',
+  asyncHandler(async (req, res) => {
+    const row = await loadOwnedFile(req, res);
+    if (!row) return;
+    const sess = await getEsignSession(String(req.params.esignSessionId || '').trim());
+    if (!sess || sess.owner_type !== 'LOAN' || String(sess.owner_ref) !== row.file_no) {
+      return sendFail(res, 404, 'NOT_FOUND', 'e-Sign session not found.', req);
+    }
+    return sendOk(res, { status: sess.status === 'SIGNED' ? 'SIGNED' : sess.status === 'FAILED' ? 'FAILED' : 'PENDING' });
+  }),
+);
+
+/** POST /api/v1/loans/:fileNo/mandate (one active mandate per file) */
+router.post(
+  '/:fileNo/mandate',
+  idempotency({ required: true }),
+  asyncHandler(async (req, res) => {
+    const row = await loadOwnedFile(req, res);
+    if (!row) return;
+    if (!row.esign_signed) {
+      return sendFail(res, 409, 'STEP_NOT_ALLOWED', 'Complete e-Sign before setting up mandate.', req);
+    }
+    const method = String(req.body?.method || 'UPI_AUTOPAY').toUpperCase();
+    if (!['UPI_AUTOPAY', 'ENACH', 'PHYSICAL_NACH'].includes(method)) {
+      return sendFail(res, 400, 'VALIDATION_ERROR', 'Invalid mandate method.', req);
+    }
+
+    // Cancel any previous pending mandate before starting a new one
+    await cancelPendingMandates(row.file_no);
+
+    const result = await callVendor(
+      'mandate.initiate',
+      { fileNo: row.file_no, method, amount: toInt(row.emi_amount, 0) },
+      { requestId: req.id, applicationId: row.file_no, idempotencyKey: req.get('Idempotency-Key') },
+    );
+    if (!result.ok) {
+      return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
+    }
+
+    const mandateId = result.data?.mandateId || `mnd_${makeUuid()}`;
+    const status = result.data?.status || 'PENDING';
+    await createMandateRow({
+      mandateId,
+      fileNo: row.file_no,
+      method,
+      vendor: result.vendor,
+      vendorRef: result.vendorRef,
+      status,
+      umrn: result.data?.umrn || null,
+      idempotencyKey: req.get('Idempotency-Key'),
+    });
+    await updateLoanFileFields({
+      fileNo: row.file_no,
+      retailerId: req.retailer.retailerId,
+      fields: {
+        mandate_method: [sql.VarChar(30), method],
+        mandate_status: [sql.VarChar(20), status],
+      },
+    });
+    await appendLoanEvent({
+      fileNo: row.file_no,
+      eventType: 'MANDATE_INITIATED',
+      actorId: req.retailer.retailerCode,
+      details: { mandateId, method },
+      requestId: req.id,
+    });
+    return sendOk(res, {
+      mandateId,
+      method,
+      status,
+      ...(result.data?.authUrl ? { authUrl: result.data.authUrl } : {}),
+      ...(result.data?.umrn ? { umrn: result.data.umrn } : {}),
+    });
+  }),
+);
+
+/** GET /api/v1/loans/:fileNo/mandate/:mandateId */
+router.get(
+  '/:fileNo/mandate/:mandateId',
+  asyncHandler(async (req, res) => {
+    const row = await loadOwnedFile(req, res);
+    if (!row) return;
+    const mandate = await getMandateRow(String(req.params.mandateId || '').trim());
+    if (!mandate || mandate.file_no !== row.file_no) {
+      return sendFail(res, 404, 'NOT_FOUND', 'Mandate not found.', req);
+    }
+
+    const result = await callVendor(
+      'mandate.status',
+      { mandateId: mandate.mandate_id, method: mandate.method },
+      { requestId: req.id, applicationId: row.file_no },
+    );
+    const status = result.ok ? result.data?.status || mandate.status : mandate.status;
+    const umrn = result.ok ? result.data?.umrn || mandate.umrn : mandate.umrn;
+    const reason = result.ok ? result.data?.reason || null : null;
+
+    if (status === 'ACTIVE' || status === 'FAILED') {
+      await updateMandateStatusRow({
+        mandateId: mandate.mandate_id,
+        fileNo: row.file_no,
+        status,
+        umrn,
+        reason,
+      });
+    }
+    return sendOk(res, {
+      method: mandate.method,
+      status,
+      ...(umrn ? { umrn } : {}),
+      ...(status === 'ACTIVE' ? { registeredAt: new Date().toISOString() } : {}),
+      ...(reason ? { reason } : {}),
+    });
+  }),
+);
+
+/** POST /api/v1/loans/:fileNo/lock */
+router.post(
+  '/:fileNo/lock',
+  idempotency({ required: true }),
+  asyncHandler(async (req, res) => {
+    const row = await loadOwnedFile(req, res);
+    if (!row) return;
+    if (!row.imei_verified || !row.imei1) {
+      return sendFail(res, 409, 'STEP_NOT_ALLOWED', 'Verify IMEI before registering device lock.', req);
+    }
+
+    const result = await callVendor(
+      'lock.register',
+      { fileNo: row.file_no, imei1: row.imei1 },
+      { requestId: req.id, applicationId: row.file_no, idempotencyKey: req.get('Idempotency-Key') },
+    );
+    if (!result.ok) {
+      return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
+    }
+
+    const deviceId = result.data?.deviceId || `dev_${makeUuid().slice(0, 8)}`;
+    await upsertLockDeviceRow({
+      fileNo: row.file_no,
+      deviceId,
+      imei1: row.imei1,
+      vendor: result.vendor || 'rocketpay',
+      stage: 'REGISTERED',
+    });
+    await appendLoanEvent({
+      fileNo: row.file_no,
+      eventType: 'LOCK_REGISTERED',
+      actorId: req.retailer.retailerCode,
+      details: { deviceId },
+      requestId: req.id,
+    });
+    return sendOk(res, {
+      deviceId,
+      imei1: row.imei1,
+      stage: 'REGISTERED',
+      enrolQrUrl: result.data?.enrolQrUrl || null,
+    });
+  }),
+);
+
+/** GET /api/v1/loans/:fileNo/lock */
+router.get(
+  '/:fileNo/lock',
+  asyncHandler(async (req, res) => {
+    const row = await loadOwnedFile(req, res);
+    if (!row) return;
+    const device = await getLockDeviceByFile(row.file_no);
+    if (!device) {
+      return sendFail(res, 404, 'NOT_FOUND', 'Device lock is not registered yet.', req);
+    }
+
+    const result = await callVendor(
+      'lock.status',
+      { deviceId: device.device_id, fileNo: row.file_no },
+      { requestId: req.id, applicationId: row.file_no },
+    );
+    const stage = result.ok ? result.data?.stage || device.stage : device.stage;
+    const policy = result.ok ? result.data?.policy || device.policy_name : device.policy_name;
+    let enrolledAt = device.enrolled_at ? toIso(device.enrolled_at) : null;
+
+    if (stage === 'ENROLLED') {
+      const ts = await markLockEnrolled({ fileNo: row.file_no, stage: 'ENROLLED' });
+      enrolledAt = ts ? ts.toISOString() : enrolledAt;
+    }
+
+    return sendOk(res, {
+      stage,
+      ...(enrolledAt ? { enrolledAt } : {}),
+      policy,
+    });
   }),
 );
 
