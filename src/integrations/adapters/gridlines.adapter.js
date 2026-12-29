@@ -99,7 +99,7 @@ function fakeResponse(service, payload) {
         vendorRef: payload?.kycSessionId || ref,
         data: {
           verified: true,
-          name: 'Ramesh Sharma',
+          name: payload?.name || 'Ramesh Sharma',
           dob: '1990-05-14',
           gender: 'M',
           addressMasked: 'Ahmedabad, Gujarat',

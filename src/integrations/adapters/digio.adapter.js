@@ -41,7 +41,7 @@ function fakeResponse(service, payload) {
       return { ok: true, vendor: VENDOR, vendorRef: ref, data: { sent: true, last4, kycSessionId: ref } };
     }
     case 'aadhaar.verify':
-      return { ok: true, vendor: VENDOR, vendorRef: payload?.kycSessionId || ref, data: { verified: true, name: 'Ramesh Sharma', dob: '1990-05-14', gender: 'M', addressMasked: 'Ahmedabad, Gujarat' } };
+      return { ok: true, vendor: VENDOR, vendorRef: payload?.kycSessionId || ref, data: { verified: true, name: payload?.name || 'Ramesh Sharma', dob: '1990-05-14', gender: 'M', addressMasked: 'Ahmedabad, Gujarat' } };
     case 'esign.start':
       return { ok: true, vendor: VENDOR, vendorRef: ref, data: { esignSessionId: ref, status: 'OTP_SENT' } };
     case 'esign.verify':

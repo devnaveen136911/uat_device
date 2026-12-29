@@ -491,7 +491,7 @@ router.post(
     }
     const result = await callVendor(
       'aadhaar.verify',
-      { kycSessionId, otp },
+      { kycSessionId, otp, name: row.pan_name || row.customer_name },
       { requestId: req.id, applicationId: row.file_no },
     );
     if (!result.ok) {
