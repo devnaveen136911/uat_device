@@ -1,33 +1,300 @@
-import { env } from '../config/env.js';
-import { logger } from '../config/logger.js';
-
 /**
- * Integration Gateway (full failover + opossum circuit breakers in Phase 11).
- * Phase 10 wires the `otp` service in fake mode without logging any secrets.
+ * Integration Gateway with per-(vendor, service) opossum circuit breakers,
+ * DB-backed routing (cached 30 s), DB-mirrored health state, call logging,
+ * and automatic failover on TECHNICAL errors only.
+ *
+ * Design: plan/VENDOR_FAILOVER_DESIGN.md
  */
-export async function callVendor(service, payload, meta = {}) {
-  if (service === 'otp' && env.VENDOR_MODE === 'fake') {
-    logger.info({
-      msg: 'OTP sent',
-      service: 'otp',
-      vendor: 'fake',
-      channel: 'SMS',
-      purpose: payload?.purpose,
-      requestId: meta.requestId,
-    });
-    return {
-      ok: true,
-      data: {
-        sent: true,
-        channel: 'SMS',
-        vendor: 'fake',
-      },
-    };
-  }
+import CircuitBreaker from 'opossum';
+import { logger } from '../config/logger.js';
+import { ADAPTERS } from './adapters/index.js';
+import { alertCircuitOpen } from './alerts.js';
+import { ERROR_CLASS, getErrorClass } from './errors.js';
+import {
+  getRoutesForService,
+  readVendorHealth,
+  writeVendorCallLog,
+  writeVendorHealth,
+} from './routeStore.js';
 
-  return {
-    ok: false,
-    code: 'NOT_IMPLEMENTED',
-    message: `Integration gateway for "${service}" (mode: ${env.VENDOR_MODE}) will be implemented in Phase 11.`,
+const RESET_TIMEOUT_MS = 60_000; // half-open after 60 s
+const CONSECUTIVE_FAIL_THRESHOLD = 5;
+const RETRY_BACKOFF_MS = 100;
+
+const breakers = new Map(); // key `${vendor}:${service}` -> { breaker, consecutiveFails, lastError, openedAtMs }
+
+let deps = {
+  adapters: ADAPTERS,
+  getRoutesForService,
+  readVendorHealth,
+  writeVendorHealth,
+  writeVendorCallLog,
+  alertCircuitOpen,
+  backoffMs: RETRY_BACKOFF_MS,
+  resetTimeoutMs: RESET_TIMEOUT_MS,
+  consecutiveFailThreshold: CONSECUTIVE_FAIL_THRESHOLD,
+};
+
+/** Allows tests to inject fake adapters/route stores without touching MSSQL. */
+export function setGatewayDeps(overrides = {}) {
+  deps = { ...deps, ...overrides };
+}
+
+export function resetGateway() {
+  for (const entry of breakers.values()) {
+    entry.breaker.removeAllListeners();
+    entry.breaker.shutdown();
+  }
+  breakers.clear();
+  deps = {
+    adapters: ADAPTERS,
+    getRoutesForService,
+    readVendorHealth,
+    writeVendorHealth,
+    writeVendorCallLog,
+    alertCircuitOpen,
+    backoffMs: RETRY_BACKOFF_MS,
+    resetTimeoutMs: RESET_TIMEOUT_MS,
+    consecutiveFailThreshold: CONSECUTIVE_FAIL_THRESHOLD,
   };
 }
+
+export function getCircuitSnapshot() {
+  const out = {};
+  for (const [key, entry] of breakers.entries()) {
+    out[key] = {
+      state: entry.breaker.opened ? 'OPEN' : entry.breaker.halfOpen ? 'HALF_OPEN' : 'CLOSED',
+      consecutiveFails: entry.consecutiveFails,
+      lastError: entry.lastError,
+      openedAtMs: entry.openedAtMs,
+    };
+  }
+  return out;
+}
+
+function sleep(ms) {
+  return ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve();
+}
+
+function getOrCreateBreaker(service, vendor, timeoutMs) {
+  const key = `${vendor}:${service}`;
+  const existing = breakers.get(key);
+  if (existing) return existing;
+
+  const entry = {
+    consecutiveFails: 0,
+    lastError: null,
+    openedAtMs: null,
+    breaker: null,
+  };
+
+  const runner = async (fn) => fn();
+  const breaker = new CircuitBreaker(runner, {
+    timeout: Math.max(timeoutMs + 500, 1000),
+    volumeThreshold: 20,
+    errorThresholdPercentage: 50,
+    resetTimeout: deps.resetTimeoutMs,
+    // Do NOT count BUSINESS or BUG errors toward opening the circuit breaker
+    errorFilter: (err) => getErrorClass(err) !== ERROR_CLASS.TECHNICAL,
+  });
+
+  breaker.on('open', () => {
+    entry.openedAtMs = Date.now();
+    deps.writeVendorHealth({
+      service,
+      vendor,
+      state: 'OPEN',
+      failCount: entry.consecutiveFails,
+      lastError: entry.lastError,
+    });
+    deps.alertCircuitOpen({
+      service,
+      vendor,
+      failCount: entry.consecutiveFails,
+      lastError: entry.lastError,
+    });
+  });
+
+  breaker.on('halfOpen', () => {
+    deps.writeVendorHealth({
+      service,
+      vendor,
+      state: 'HALF_OPEN',
+      failCount: entry.consecutiveFails,
+      lastError: entry.lastError,
+    });
+  });
+
+  breaker.on('close', () => {
+    entry.consecutiveFails = 0;
+    entry.lastError = null;
+    entry.openedAtMs = null;
+    deps.writeVendorHealth({
+      service,
+      vendor,
+      state: 'CLOSED',
+      failCount: 0,
+      lastError: null,
+    });
+  });
+
+  entry.breaker = breaker;
+  breakers.set(key, entry);
+  return entry;
+}
+
+function serviceBusyResponse() {
+  return {
+    ok: false,
+    status: 503,
+    code: 'SERVICE_BUSY',
+    errorClass: ERROR_CLASS.TECHNICAL,
+    message: 'Service is busy right now. Your progress is saved — please try again.',
+  };
+}
+
+/**
+ * Call an external service through the integration gateway.
+ * Signature stays backward compatible with Phase 10: callVendor(service, payload, meta).
+ *
+ * @param {string} service
+ * @param {object} payload
+ * @param {object} [meta]  { requestId, applicationId, idempotencyKey, preferChannel, previousChannel, fetchFn, envConfig }
+ */
+export async function callVendor(service, payload, meta = {}) {
+  const routes = await deps.getRoutesForService(service);
+  if (!routes || routes.length === 0) {
+    logger.warn({ msg: 'No enabled vendor routes for service', service, requestId: meta.requestId });
+    return serviceBusyResponse();
+  }
+
+  let attemptedAny = false;
+
+  for (const route of routes) {
+    const vendor = route.vendor;
+    const adapter = deps.adapters[vendor];
+    if (!adapter) {
+      logger.warn({ msg: 'Adapter missing for vendor', service, vendor });
+      continue;
+    }
+
+    const timeoutMs = Number(route.timeout_ms || 8000);
+    const maxRetries = Math.max(0, Number(route.max_retries ?? 1));
+    const entry = getOrCreateBreaker(service, vendor, timeoutMs);
+
+    // Sync cross-server OPEN state from vendor_health
+    const remote = await deps.readVendorHealth(service, vendor);
+    const remoteOpen =
+      remote &&
+      remote.state === 'OPEN' &&
+      remote.opened_at &&
+      Date.now() - new Date(remote.opened_at).getTime() < deps.resetTimeoutMs;
+
+    if (entry.breaker.opened || remoteOpen) {
+      logger.info({ msg: 'Skipping vendor with open circuit', service, vendor, requestId: meta.requestId });
+      continue;
+    }
+
+    attemptedAny = true;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const started = Date.now();
+      try {
+        const result = await entry.breaker.fire(() =>
+          adapter(service, payload, { ...meta, timeoutMs }),
+        );
+        const durationMs = Date.now() - started;
+
+        entry.consecutiveFails = 0;
+        entry.lastError = null;
+        await deps.writeVendorCallLog({
+          requestId: meta.requestId,
+          applicationId: meta.applicationId,
+          service,
+          vendor,
+          durationMs,
+          httpStatus: 200,
+          resultClass: ERROR_CLASS.OK,
+        });
+
+        return {
+          ok: true,
+          vendor: result.vendor || vendor,
+          vendorRef: result.vendorRef || null,
+          data: result.data,
+        };
+      } catch (err) {
+        const durationMs = Date.now() - started;
+        const isBreakerOpen = err?.code === 'EOPENBREAKER';
+        const errorClass = getErrorClass(err);
+        const httpStatus = err?.httpStatus ?? null;
+
+        await deps.writeVendorCallLog({
+          requestId: meta.requestId,
+          applicationId: meta.applicationId,
+          service,
+          vendor,
+          durationMs,
+          httpStatus,
+          resultClass: isBreakerOpen ? ERROR_CLASS.TECHNICAL : errorClass,
+        });
+
+        if (errorClass === ERROR_CLASS.BUSINESS) {
+          // Business result: never retry, never switch, never trip circuit
+          return {
+            ok: false,
+            status: httpStatus || 422,
+            code: err.code || 'BUSINESS_REJECTED',
+            errorClass: ERROR_CLASS.BUSINESS,
+            message: err.message || 'Verification failed.',
+          };
+        }
+
+        if (errorClass === ERROR_CLASS.BUG) {
+          // Our bug: never retry, never switch, never trip circuit
+          logger.error({
+            msg: 'Vendor call failed due to BUG / bad request',
+            service,
+            vendor,
+            code: err.code,
+            httpStatus,
+            requestId: meta.requestId,
+          });
+          return {
+            ok: false,
+            status: 500,
+            code: 'INTERNAL_ERROR',
+            errorClass: ERROR_CLASS.BUG,
+            message: 'Something went wrong while processing your request.',
+          };
+        }
+
+        // TECHNICAL error
+        entry.consecutiveFails += 1;
+        entry.lastError = err?.message || 'technical error';
+
+        if (!entry.breaker.opened && entry.consecutiveFails >= deps.consecutiveFailThreshold) {
+          entry.breaker.open();
+        }
+
+        // If circuit just opened or error is non-retryable, move immediately to next vendor
+        if (entry.breaker.opened || isBreakerOpen || err?.retryable === false) {
+          break;
+        }
+
+        if (attempt < maxRetries) {
+          await sleep(deps.backoffMs * (attempt + 1));
+          continue;
+        }
+      }
+    }
+  }
+
+  if (!attemptedAny) {
+    logger.warn({ msg: 'All vendor circuits open for service', service, requestId: meta.requestId });
+  }
+  return serviceBusyResponse();
+}
+
+/** Alias matching Phase 11 spec wording: gateway.call(service, payload, meta). */
+export const call = callVendor;

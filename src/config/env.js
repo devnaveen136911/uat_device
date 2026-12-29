@@ -47,6 +47,60 @@ const schema = z.object({
 
   UPLOAD_DIR: z.string().optional().default(''),
   VENDOR_MODE: z.enum(['fake', 'real']).default('fake'),
+  VENDOR_ROUTE_CACHE_MS: int(30000),
+
+  // OTP (Smartflo SMS primary, WhatsApp backup)
+  OTP_MODE: z.enum(['', 'fake', 'real']).optional().default(''),
+  SMARTFLO_BASE_URL: z.string().optional().default(''),
+  SMARTFLO_API_TOKEN: z.string().optional().default(''),
+  SMARTFLO_AUTH_SCHEME: z.string().optional().default(''),
+  SMARTFLO_SMS_SEND_PATH: z.string().optional().default(''),
+  SMARTFLO_SMS_SENDER_ID: z.string().optional().default(''),
+  SMARTFLO_SMS_DLT_ENTITY_ID: z.string().optional().default(''),
+  SMARTFLO_SMS_DLT_TEMPLATE_ID: z.string().optional().default(''),
+  SMARTFLO_WA_OTP_TEMPLATE: z.string().optional().default(''),
+  SMARTFLO_WA_OTP_LANG: z.string().optional().default(''),
+
+  // Gridlines
+  GRIDLINES_ENV: z.enum(['TEST', 'LIVE']).optional().default('TEST'),
+  GRIDLINES_API_KEY: z.string().optional().default(''),
+  GRIDLINES_PAN_PATH: z.string().optional().default(''),
+  GRIDLINES_GST_PATH: z.string().optional().default(''),
+  GRIDLINES_DIGILOCKER_PATH: z.string().optional().default(''),
+  GRIDLINES_AADHAAR_OTP_PATH: z.string().optional().default(''),
+  GRIDLINES_BANK_PATH: z.string().optional().default(''),
+  GRIDLINES_LIVENESS_PATH: z.string().optional().default('liveness/passive-check'),
+
+  // Digio
+  DIGIO_BASE_URL: z.string().optional().default(''),
+  DIGIO_CLIENT_ID: z.string().optional().default(''),
+  DIGIO_CLIENT_SECRET: z.string().optional().default(''),
+
+  // CERSAI CKYCRR 2.0
+  CERSAI_BASE_URL: z.string().optional().default(''),
+  CERSAI_CLIENT_ID: z.string().optional().default(''),
+  CERSAI_API_KEY: z.string().optional().default(''),
+
+  // Credit bureaus
+  CRIF_BASE_URL: z.string().optional().default(''),
+  CRIF_API_KEY: z.string().optional().default(''),
+  CRIF_USER_ID: z.string().optional().default(''),
+  CRIF_PASSWORD: z.string().optional().default(''),
+  CIBIL_BASE_URL: z.string().optional().default(''),
+  CIBIL_API_KEY: z.string().optional().default(''),
+  CIBIL_MEMBER_CODE: z.string().optional().default(''),
+
+  // RocketPay
+  ROCKETPAY_BASE_URL: z.string().optional().default(''),
+  ROCKETPAY_API_TOKEN: z.string().optional().default(''),
+
+  // Optional SMTP alerting when a circuit opens
+  ALERT_EMAIL_TO: z.string().optional().default(''),
+  SMTP_HOST: z.string().optional().default(''),
+  SMTP_PORT: int(587),
+  SMTP_USER: z.string().optional().default(''),
+  SMTP_PASS: z.string().optional().default(''),
+  SMTP_FROM: z.string().optional().default(''),
 });
 
 const parsed = schema.parse(process.env);

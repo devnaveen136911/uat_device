@@ -34,6 +34,7 @@ Spec: `plan/API_CONTRACT.md` · Failover design: `plan/VENDOR_FAILOVER_DESIGN.md
 - `npm test` — run Vitest + Supertest suite
 - `npm run db:migrate` — apply `database/device-finance/*.sql` in order
 - `npm run db:seed-dev` — insert idempotent fake dev data (non-production only)
+- `npm run vendor:route -- list | enable <vendor> <service> | disable <vendor> <service>` — toggle vendor routes in `dbo.vendor_route` without a release
 
 ## Implemented endpoints
 
@@ -42,6 +43,9 @@ Spec: `plan/API_CONTRACT.md` · Failover design: `plan/VENDOR_FAILOVER_DESIGN.md
   - Auth: `GET /auth/session`, `POST /auth/login`, `POST /auth/login/mpin`, `POST /auth/otp/send`, `POST /auth/otp/verify`, `POST /auth/password/reset`, `POST /auth/refresh`, `POST /auth/logout`
   - Workspace: `GET /retailer/profile`, `GET /dashboard`, `GET /files`, `GET /files/:fileNo`, `GET /notifications`, `POST /notifications/read-all`, `POST /notifications/:id/read`
   - Catalogue: `GET /products`, `GET /products/:id`, `GET /schemes`
+- **Phase 11 (Integration Gateway & Failover):**
+  - `src/integrations/gateway.js` with `opossum` circuit breakers per `(vendor, service)`, 30 s cached `dbo.vendor_route`, `dbo.vendor_health` mirroring, `dbo.vendor_call_log`, alert hook on circuit open.
+  - Adapters (fake + real mode): `smartflo` (OTP: SMS primary + WhatsApp backup; falls back to fake if env keys missing; SMS path kept in fake fallback until `SMARTFLO_SMS_SEND_PATH` is confirmed from Smartflo portal), `gridlines`, `digio`, `cersai`, `crif`, `cibil`, `rocketpay`.
 
 ## Notes
 

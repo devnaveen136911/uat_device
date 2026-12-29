@@ -61,6 +61,8 @@ const DUMMY_HASH = bcrypt.hashSync('not-a-real-password-sentinel', 10);
 const otpSendSchema = z.object({
   mobile: z.string().min(1, 'Enter a valid 10-digit mobile number.'),
   purpose: z.enum(['LOGIN', 'REGISTER', 'RESET', 'CUSTOMER_CONSENT']).default('CUSTOMER_CONSENT'),
+  preferChannel: z.enum(['sms', 'whatsapp']).optional(),
+  previousChannel: z.enum(['sms', 'whatsapp']).optional(),
 });
 
 const otpVerifySchema = z.object({
@@ -298,28 +300,33 @@ router.post(
 
     const delivery = await callVendor(
       'otp',
-      { mobileMasked, purpose: parsed.data.purpose, otp },
-      { requestId: req.id },
+      { mobile: mobileDigits, mobileMasked, purpose: parsed.data.purpose, otp },
+      {
+        requestId: req.id,
+        idempotencyKey: req.get('Idempotency-Key')?.trim() || otpRef,
+        preferChannel: parsed.data.preferChannel,
+        previousChannel: parsed.data.previousChannel,
+      },
     );
 
     if (!delivery.ok) {
       return sendFail(
         res,
-        503,
-        'SERVICE_BUSY',
-        'Unable to send OTP right now. Please try again shortly.',
+        delivery.status || 503,
+        delivery.code || 'SERVICE_BUSY',
+        delivery.message || 'Unable to send OTP right now. Please try again shortly.',
         req,
       );
     }
 
-    const channel = delivery.data?.channel || 'SMS';
+    const channel = String(delivery.data?.channel || 'sms').toLowerCase();
     await insertOtpRequest({
       otpRef,
       mobileHash,
       mobileMasked,
       purpose: parsed.data.purpose,
       otpHash,
-      channel,
+      channel: channel.toUpperCase(),
       expiresSec: OTP_TTL_SEC,
     });
 
