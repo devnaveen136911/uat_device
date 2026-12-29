@@ -575,6 +575,24 @@ onboardingRouter.post(
   }),
 );
 
+/**
+ * Auto-approves an onboarding application after 3 s ONLY in fake vendor mode
+ * AND outside production. Never auto-approves in production or real vendor mode.
+ */
+export function resolveOnboardingStatus(appRow, cfg = env, nowMs = Date.now()) {
+  let status = appRow.status;
+  if (
+    status === 'UNDER_REVIEW' &&
+    !cfg.isProd &&
+    cfg.NODE_ENV !== 'production' &&
+    cfg.VENDOR_MODE === 'fake' &&
+    nowMs - new Date(appRow.submitted_at).getTime() >= 3000
+  ) {
+    status = 'APPROVED';
+  }
+  return status;
+}
+
 /** GET /api/v1/onboarding/status */
 onboardingRouter.get(
   '/status',
@@ -584,16 +602,7 @@ onboardingRouter.get(
     if (!appRow) {
       return sendFail(res, 404, 'NOT_FOUND', 'No submitted onboarding application found.', req);
     }
-    let status = appRow.status;
-    // In fake vendor mode (non-production only), auto-approve after 3 s so E2E/demo onboarding completes
-    if (
-      status === 'UNDER_REVIEW' &&
-      !env.isProd &&
-      env.VENDOR_MODE === 'fake' &&
-      Date.now() - new Date(appRow.submitted_at).getTime() >= 3000
-    ) {
-      status = 'APPROVED';
-    }
+    const status = resolveOnboardingStatus(appRow, env, Date.now());
     return sendOk(res, {
       id: appRow.app_no,
       status,
