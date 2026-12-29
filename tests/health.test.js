@@ -18,6 +18,7 @@ describe('Phase 9 server skeleton', () => {
 
     expect(res.status).toBe(200);
     expect(res.headers['x-request-id']).toBe('req-test-1234');
+    expect(res.headers['cross-origin-resource-policy']).toBe('same-origin');
     expect(res.body.ok).toBe(true);
     expect(res.body.data).toHaveProperty('db');
     expect(res.body.data).toHaveProperty('version', '1.0.0');
@@ -42,6 +43,7 @@ describe('Phase 9 server skeleton', () => {
     const okRes = await request(app).get(saved.url);
     expect(okRes.status).toBe(200);
     expect(okRes.headers['content-type']).toContain('image/jpeg');
+    expect(okRes.headers['cross-origin-resource-policy']).toBe('cross-origin');
 
     const badSig = await request(app).get(`/api/v1/photos/${saved.photoId}?exp=9999999999&sig=bad`);
     expect(badSig.status).toBe(403);

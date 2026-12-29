@@ -23,6 +23,7 @@ router.get(
 
     res.setHeader('Content-Type', file.mimeType);
     res.setHeader('Cache-Control', 'private, max-age=60');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     return res.send(file.buffer);
   }),
 );
