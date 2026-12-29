@@ -1,6 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
-import { getTokenState } from '../repositories/authRepo.js';
+import { findValidVerificationToken, getTokenState } from '../repositories/authRepo.js';
+import { sha256 } from '../utils/crypto.js';
 import { sendFail } from '../utils/envelope.js';
 
 function extractBearer(req) {
@@ -77,24 +78,49 @@ export async function authenticate(req, res, next) {
   return next();
 }
 
-/** Requires a valid onboarding Bearer token (issued after mobile OTP with purpose REGISTER). */
-export function authenticateOnboarding(req, res, next) {
+/**
+ * Requires a valid onboarding Bearer token:
+ * - Either a signed onboarding JWT, OR
+ * - A valid verificationToken issued by POST /auth/otp/verify with purpose='REGISTER'.
+ */
+export async function authenticateOnboarding(req, res, next) {
   const token = extractBearer(req);
   if (!token) {
     return sendFail(res, 401, 'UNAUTHENTICATED', 'Onboarding session token required.', req);
   }
   try {
     const decoded = jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'] });
-    if (decoded.typ !== 'onboarding') {
-      return sendFail(res, 401, 'TOKEN_EXPIRED', 'Invalid onboarding token.', req);
+    if (decoded.typ === 'onboarding') {
+      req.onboarding = {
+        draftId: decoded.draftId,
+        mobileHash: decoded.mobileHash,
+        mobileMasked: decoded.mobileMasked,
+      };
+      return next();
+    }
+    return sendFail(res, 401, 'TOKEN_EXPIRED', 'Invalid onboarding token.', req);
+  } catch {
+    // Fall through to check REGISTER verificationToken stored in dbo.otp_request
+  }
+
+  try {
+    const row = await findValidVerificationToken(sha256(token), 'REGISTER');
+    if (!row) {
+      return sendFail(
+        res,
+        401,
+        'TOKEN_EXPIRED',
+        'Onboarding session expired. Verify mobile again.',
+        req,
+      );
     }
     req.onboarding = {
-      draftId: decoded.draftId,
-      mobileHash: decoded.mobileHash,
-      mobileMasked: decoded.mobileMasked,
+      draftId: null,
+      mobileHash: row.mobile_hash,
+      mobileMasked: row.mobile_masked,
     };
     return next();
-  } catch {
-    return sendFail(res, 401, 'TOKEN_EXPIRED', 'Onboarding session expired. Verify mobile again.', req);
+  } catch (err) {
+    return next(err);
   }
 }

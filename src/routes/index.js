@@ -7,6 +7,8 @@ import dashboardRoutes from './dashboard.routes.js';
 import filesRoutes from './files.routes.js';
 import notificationsRoutes from './notifications.routes.js';
 import { productsRouter, schemesRouter } from './products.routes.js';
+import { geoRouter, ifscRouter, onboardingRouter } from './onboarding.routes.js';
+import loansRoutes from './loans.routes.js';
 
 const router = Router();
 
@@ -19,7 +21,11 @@ router.use('/files', filesRoutes);
 router.use('/notifications', notificationsRoutes);
 router.use('/products', productsRouter);
 router.use('/schemes', schemesRouter);
+router.use('/onboarding', onboardingRouter);
+router.use('/ifsc', ifscRouter);
+router.use('/geo', geoRouter);
+router.use('/loans', loansRoutes);
 
-// Phases 11–13 mount /onboarding, /loans, /tickets, /webhooks here
+// Phase 13 mounts /tickets and /webhooks here
 
 export default router;

@@ -46,6 +46,9 @@ Spec: `plan/API_CONTRACT.md` · Failover design: `plan/VENDOR_FAILOVER_DESIGN.md
 - **Phase 11 (Integration Gateway & Failover):**
   - `src/integrations/gateway.js` with `opossum` circuit breakers per `(vendor, service)`, 30 s cached `dbo.vendor_route`, `dbo.vendor_health` mirroring, `dbo.vendor_call_log`, alert hook on circuit open.
   - Adapters (fake + real mode): `smartflo` (OTP: SMS primary + WhatsApp backup; falls back to fake if env keys missing; SMS path kept in fake fallback until `SMARTFLO_SMS_SEND_PATH` is confirmed from Smartflo portal), `gridlines`, `digio`, `cersai`, `crif`, `cibil`, `rocketpay`.
+- **Phase 12 (Onboarding, Loan & Credit):**
+  - Onboarding: `GET/PATCH/DELETE /onboarding/draft` (strict §2 whitelist), email send/verify, GST/PAN/Aadhaar OTP+verify (fuzzy name match ≥ 80 else `manual_review_flag`), live selfie & photos, bank verify, submit, status, resubmit, activate (MPIN), agreement e-Sign, `GET /ifsc/:ifsc`, `GET /geo/reverse`.
+  - Loans & credit: `POST/GET/PATCH /loans` (server-owned state machine, §6 whitelist, server-computed EMI), PAN, CKYC search/verify, DigiLocker start/status, Aadhaar OTP+verify, live selfie, `POST /loans/:fileNo/credit-check` (CRIF → CIBIL, 24 h cache, `dbo.credit_policy`, encrypted raw report), IMEI (Luhn + duplicate check), live photos, submit, TVR status, cancel (blocked after e-Sign), `dbo.loan_event` audit trail.
 
 ## Notes
 

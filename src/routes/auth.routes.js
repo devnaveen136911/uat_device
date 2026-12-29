@@ -387,10 +387,11 @@ router.post(
     }
 
     const verificationToken = makeOpaqueToken(32);
+    const tokenTtlSec = row.purpose === 'REGISTER' ? 2 * 3600 : VERIFY_TOKEN_TTL_SEC;
     await markOtpVerified({
       otpId: row.otp_id,
       verificationTokenHash: sha256(verificationToken),
-      tokenTtlSec: VERIFY_TOKEN_TTL_SEC,
+      tokenTtlSec,
     });
 
     return sendOk(res, {
