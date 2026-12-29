@@ -1,0 +1,9 @@
+### Health check
+GET http://localhost:5100/api/v1/health
+X-Request-Id: req-manual-001
+
+### Not found (contract envelope check)
+GET http://localhost:5100/api/v1/unknown
+
+### Signed photo (replace photoId, exp and sig from an upload response)
+GET http://localhost:5100/api/v1/photos/ph_replace_me?exp=9999999999&sig=replace_me
