@@ -116,6 +116,21 @@ export async function markNotificationReadForRetailer({ retailerId, notification
   return listNotificationsForRetailer({ retailerId });
 }
 
+export async function createNotificationRow({ retailerId, title, body, link = null }) {
+  const res = await query(
+    `INSERT INTO dbo.notification (retailer_id, title, body, link, is_read)
+     OUTPUT INSERTED.*
+     VALUES (@retailerId, @title, @body, @link, 0)`,
+    {
+      retailerId: [sql.Int, retailerId],
+      title: [sql.NVarChar(180), String(title).slice(0, 180)],
+      body: [sql.NVarChar(400), String(body).slice(0, 400)],
+      link: [sql.NVarChar(200), link ? String(link).slice(0, 200) : null],
+    },
+  );
+  return res.recordset[0] || null;
+}
+
 export async function listProducts({ brand, q }) {
   const clauses = ['is_active = 1'];
   const params = {};

@@ -10,7 +10,8 @@
     "test": "vitest run",
     "db:migrate": "node src/db/migrate.js",
     "db:seed-dev": "node src/db/seedDev.js",
-    "vendor:route": "node src/scripts/vendorRoute.js"
+    "vendor:route": "node src/scripts/vendorRoute.js",
+    "ops": "node src/scripts/ops.js"
   },
   "engines": {
     "node": ">=20"

@@ -1,5 +1,13 @@
 import { query, sql } from '../db/pool.js';
 
+export async function findLoanByFileNo(fileNo) {
+  const res = await query(
+    `SELECT TOP 1 * FROM dbo.loan_file WHERE file_no = @fileNo`,
+    { fileNo: [sql.VarChar(30), fileNo] },
+  );
+  return res.recordset[0] || null;
+}
+
 export async function findActiveLoanByMobileHash({ retailerId, mobileHash }) {
   const res = await query(
     `SELECT TOP 1 file_no, status
