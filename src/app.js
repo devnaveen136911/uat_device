@@ -19,7 +19,7 @@ export function createApp(options = {}) {
     app.locals.webhookSecret = options.webhookSecret;
   }
 
-  app.use(helmet());
+  app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(
     cors({
       origin(origin, cb) {
