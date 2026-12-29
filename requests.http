@@ -1,9 +1,108 @@
+@baseUrl = http://localhost:5100/api/v1
+
 ### Health check
-GET http://localhost:5100/api/v1/health
+GET {{baseUrl}}/health
 X-Request-Id: req-manual-001
 
+### Login with password (fake dev seed retailer)
+# @name login
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{
+  "identifier": "NDP-R-1045",
+  "password": "DemoPass@123"
+}
+
+### Login with MPIN (scoped to deviceId pwa-web)
+POST {{baseUrl}}/auth/login/mpin
+Content-Type: application/json
+
+{
+  "mpin": "1234",
+  "deviceId": "pwa-web"
+}
+
+### Get current session
+GET {{baseUrl}}/auth/session
+Authorization: Bearer {{login.response.body.data.accessToken}}
+
+### Send OTP (fake mode logs "OTP sent" with no OTP value)
+POST {{baseUrl}}/auth/otp/send
+Content-Type: application/json
+Idempotency-Key: manual-otp-send-001
+
+{
+  "mobile": "9876544321",
+  "purpose": "LOGIN"
+}
+
+### Verify OTP
+POST {{baseUrl}}/auth/otp/verify
+Content-Type: application/json
+
+{
+  "otpRef": "otp_replace_me",
+  "otp": "123456"
+}
+
+### Reset password (requires verificationToken from purpose=RESET)
+POST {{baseUrl}}/auth/password/reset
+Content-Type: application/json
+
+{
+  "verificationToken": "vt_replace_me",
+  "password": "NewDemoPassword@1"
+}
+
+### Refresh access token (uses httpOnly cookie set by login)
+POST {{baseUrl}}/auth/refresh
+
+### Logout (revokes refresh cookie)
+POST {{baseUrl}}/auth/logout
+
+### Retailer profile
+GET {{baseUrl}}/retailer/profile
+Authorization: Bearer {{login.response.body.data.accessToken}}
+
+### Dashboard summary
+GET {{baseUrl}}/dashboard
+Authorization: Bearer {{login.response.body.data.accessToken}}
+
+### List files (optional filters: ?status=pending&q=Samsung)
+GET {{baseUrl}}/files
+Authorization: Bearer {{login.response.body.data.accessToken}}
+
+### Get file detail
+GET {{baseUrl}}/files/NDP-4821
+Authorization: Bearer {{login.response.body.data.accessToken}}
+
+### List notifications (optional: ?unread=true)
+GET {{baseUrl}}/notifications
+Authorization: Bearer {{login.response.body.data.accessToken}}
+
+### Mark notification read
+POST {{baseUrl}}/notifications/1/read
+Authorization: Bearer {{login.response.body.data.accessToken}}
+
+### Mark all notifications read
+POST {{baseUrl}}/notifications/read-all
+Authorization: Bearer {{login.response.body.data.accessToken}}
+
+### List products (optional filters: ?brand=Samsung&q=A15)
+GET {{baseUrl}}/products
+Authorization: Bearer {{login.response.body.data.accessToken}}
+
+### Get product detail
+GET {{baseUrl}}/products/prod-1
+Authorization: Bearer {{login.response.body.data.accessToken}}
+
+### List schemes
+GET {{baseUrl}}/schemes?productId=prod-1
+Authorization: Bearer {{login.response.body.data.accessToken}}
+
 ### Not found (contract envelope check)
-GET http://localhost:5100/api/v1/unknown
+GET {{baseUrl}}/unknown
 
 ### Signed photo (replace photoId, exp and sig from an upload response)
-GET http://localhost:5100/api/v1/photos/ph_replace_me?exp=9999999999&sig=replace_me
+GET {{baseUrl}}/photos/ph_replace_me?exp=9999999999&sig=replace_me

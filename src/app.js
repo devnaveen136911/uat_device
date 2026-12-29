@@ -7,11 +7,14 @@ import { apiRateLimit } from './middleware/rateLimit.js';
 import { errorHandler, notFound } from './middleware/errorHandler.js';
 import routes from './routes/index.js';
 
-export function createApp() {
+export function createApp(options = {}) {
   const app = express();
 
   app.disable('x-powered-by');
   if (env.TRUST_PROXY > 0) app.set('trust proxy', env.TRUST_PROXY);
+  if (options.tokenStateChecker) {
+    app.locals.tokenStateChecker = options.tokenStateChecker;
+  }
 
   app.use(helmet());
   app.use(
