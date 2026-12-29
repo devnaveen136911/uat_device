@@ -46,6 +46,7 @@ export async function getOrCreateDraft({ mobileHash, mobileMasked }) {
 }
 
 export async function updateDraft({ draftId, step, hasGst, data }) {
+  const stepInt = Number.isInteger(Number(step)) ? Number(step) : 1;
   const res = await query(
     `UPDATE dbo.onboarding_draft
      SET step = @step,
@@ -57,7 +58,7 @@ export async function updateDraft({ draftId, step, hasGst, data }) {
      WHERE draft_id = @draftId`,
     {
       draftId: [sql.Int, draftId],
-      step: [sql.Int, step ?? 1],
+      step: [sql.Int, stepInt],
       hasGst: [sql.Bit, hasGst === null || hasGst === undefined ? null : hasGst ? 1 : 0],
       dataJson: [sql.NVarChar(sql.MAX), JSON.stringify(data || {})],
     },

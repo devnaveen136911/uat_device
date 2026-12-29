@@ -53,10 +53,31 @@ async function loadDraft(req) {
   return { row, data: formatDraftRow(row) };
 }
 
+const ALLOWED_STEPS = new Set([
+  'mobile',
+  'details',
+  'gst',
+  'business',
+  'owner',
+  'bank',
+  'shop',
+  'review',
+  'status',
+  'activate',
+  'agreement',
+  'esign',
+  'sign-otp',
+  'done',
+]);
+
 function applyDraftWhitelist(current, patch = {}) {
   const next = structuredClone(current);
-  if (patch.step !== undefined && Number.isInteger(Number(patch.step))) {
-    next.step = Math.max(1, Math.min(12, Number(patch.step)));
+  if (patch.step !== undefined) {
+    if (typeof patch.step === 'string' && ALLOWED_STEPS.has(patch.step)) {
+      next.step = patch.step;
+    } else if (Number.isInteger(Number(patch.step))) {
+      next.step = Math.max(1, Math.min(14, Number(patch.step)));
+    }
   }
   if (patch.consent !== undefined) next.consent = Boolean(patch.consent);
   if (patch.hasGst !== undefined) next.hasGst = Boolean(patch.hasGst);
@@ -563,11 +584,21 @@ onboardingRouter.get(
     if (!appRow) {
       return sendFail(res, 404, 'NOT_FOUND', 'No submitted onboarding application found.', req);
     }
+    let status = appRow.status;
+    // In fake vendor mode (non-production only), auto-approve after 3 s so E2E/demo onboarding completes
+    if (
+      status === 'UNDER_REVIEW' &&
+      !env.isProd &&
+      env.VENDOR_MODE === 'fake' &&
+      Date.now() - new Date(appRow.submitted_at).getTime() >= 3000
+    ) {
+      status = 'APPROVED';
+    }
     return sendOk(res, {
       id: appRow.app_no,
-      status: appRow.status,
+      status,
       ...(appRow.reason ? { reason: appRow.reason } : {}),
-      reviewEtaSec: appRow.status === 'UNDER_REVIEW' ? 60 : 0,
+      reviewEtaSec: status === 'UNDER_REVIEW' ? 3 : 0,
     });
   }),
 );
