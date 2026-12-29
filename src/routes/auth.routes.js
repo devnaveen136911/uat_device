@@ -2,6 +2,7 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { env } from '../config/env.js';
+import { resolveOtpMode } from '../integrations/adapters/smartflo.adapter.js';
 import { callVendor } from '../integrations/gateway.js';
 import { authenticate, signAccessToken } from '../middleware/auth.js';
 import { idempotency } from '../middleware/idempotency.js';
@@ -264,6 +265,16 @@ router.post(
   }),
 );
 
+/** Chooses a fixed FAKE_OTP_CODE only when OTP mode is fake AND not in production. */
+export function generateOtpForEnv(cfg = env) {
+  const mode = resolveOtpMode(cfg);
+  const fixed = String(cfg.FAKE_OTP_CODE || '').trim();
+  if (cfg.NODE_ENV !== 'production' && !cfg.isProd && mode === 'fake' && /^\d{6}$/.test(fixed)) {
+    return fixed;
+  }
+  return makeOtpCode();
+}
+
 /** POST /api/v1/auth/otp/send */
 router.post(
   '/otp/send',
@@ -294,7 +305,7 @@ router.post(
       );
     }
 
-    const otp = makeOtpCode();
+    const otp = generateOtpForEnv(env);
     const otpRef = `otp_${makeUuid()}`;
     const otpHash = sha256(otp);
 

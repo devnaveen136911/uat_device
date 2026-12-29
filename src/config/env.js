@@ -51,6 +51,7 @@ const schema = z.object({
 
   // OTP (Smartflo SMS primary, WhatsApp backup)
   OTP_MODE: z.enum(['', 'fake', 'real']).optional().default(''),
+  FAKE_OTP_CODE: z.string().optional().default(''),
   SMARTFLO_BASE_URL: z.string().optional().default(''),
   SMARTFLO_API_TOKEN: z.string().optional().default(''),
   SMARTFLO_AUTH_SCHEME: z.string().optional().default(''),
@@ -111,6 +112,12 @@ const parsed = schema.parse(process.env);
 const isProd = parsed.NODE_ENV === 'production';
 if (isProd && (!parsed.JWT_SECRET || !parsed.PHOTO_URL_SECRET)) {
   throw new Error('JWT_SECRET and PHOTO_URL_SECRET must be set in production.');
+}
+if (isProd && String(parsed.FAKE_OTP_CODE || '').trim() !== '') {
+  throw new Error('FAKE_OTP_CODE must NOT be set when NODE_ENV=production.');
+}
+if (parsed.FAKE_OTP_CODE && !/^\d{6}$/.test(parsed.FAKE_OTP_CODE.trim())) {
+  throw new Error('FAKE_OTP_CODE must be exactly 6 digits.');
 }
 
 export const env = {
