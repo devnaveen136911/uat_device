@@ -5,6 +5,7 @@
 import { env } from '../../config/env.js';
 import { ERROR_CLASS, VendorError } from '../errors.js';
 import { vendorFetch } from '../httpClient.js';
+import { getMissingConfig, getServiceMode, isKycService } from '../modes.js';
 import { makeUuid } from '../../utils/crypto.js';
 
 const VENDOR = 'digio';
@@ -19,7 +20,7 @@ function isReal(cfg) {
 }
 
 function authHeader(cfg) {
-  const pair = `${cfg.DIGIO_CLIENT_ID}:${cfg.DIGIO_CLIENT_SECRET}`;
+  const pair = `${cfg.DIGIO_CLIENT_ID}:${cfg.DIGIO_CLIENT_SECRET}`.replace(/\s+/g, '');
   return `Basic ${Buffer.from(pair, 'utf8').toString('base64')}`;
 }
 
@@ -42,6 +43,8 @@ function fakeResponse(service, payload) {
     }
     case 'aadhaar.verify':
       return { ok: true, vendor: VENDOR, vendorRef: payload?.kycSessionId || ref, data: { verified: true, name: payload?.name || 'Ramesh Sharma', dob: '1990-05-14', gender: 'M', addressMasked: 'Ahmedabad, Gujarat' } };
+    case 'business.verify':
+      return { ok: true, vendor: VENDOR, vendorRef: ref, data: { number: payload?.number || 'UDYAM-GJ-01-0000001', name: 'Shree Sai Mobile Point', address: 'Shop 12, Demo Market, Ahmedabad, Gujarat 380009' } };
     case 'esign.start':
       return { ok: true, vendor: VENDOR, vendorRef: ref, data: { esignSessionId: ref, status: 'OTP_SENT' } };
     case 'esign.verify':
@@ -62,8 +65,215 @@ function fakeResponse(service, payload) {
   }
 }
 
+const sandboxHost = 'ext.digio.in';
+
+/**
+ * The Digio page, opened in the app's own window (Digio's "redirection approach"). In a frame Digio opens the government DigiLocker page
+ * as a separate popup, because that page refuses to be framed; in the same window everything stays in one screen and comes back to
+ * redirectUrl. With the access token the owner is not asked to log in to Digio.
+ */
+function gatewayUrl(cfg, { id, txn, identifier, token, redirectUrl }) {
+  const host = new URL(String(cfg.DIGIO_BASE_URL).trim()).hostname;
+  const front = { [sandboxHost]: `https://${sandboxHost}`, 'api.digio.in': 'https://app.digio.in' }[host];
+  if (!front) throw kycError('DIGIO_BASE_URL is not a known Digio address', 'VENDOR_NOT_CONFIGURED');
+  const path = [id, txn, identifier].map(encodeURIComponent).join('/');
+  const query = [
+    token && `token_id=${encodeURIComponent(token)}`,
+    'sdkver=11.0',
+    `redirect_url=${encodeURIComponent(redirectUrl)}`,
+    `theme=${encodeURIComponent(JSON.stringify({ PRIMARY_COLOR: '#D7261E' }))}`,
+  ].filter(Boolean).join('&');
+  return `${front}/#/gateway/login/${path}?${query}`;
+}
+
+function kycError(message, code = 'VENDOR_BAD_RESPONSE') {
+  return new VendorError(message, { errorClass: ERROR_CLASS.TECHNICAL, code, vendor: VENDOR, retryable: false });
+}
+
+function kycReject(code, message) {
+  return new VendorError(message, { errorClass: ERROR_CLASS.BUSINESS, code, httpStatus: 422, vendor: VENDOR, retryable: false });
+}
+
+/** Finds the document of one kind anywhere in a finished step. Digio's docs do not fix the exact place. */
+function findDocument(root, types, keyName) {
+  let level = [root];
+  for (let depth = 0; depth < 7 && level.length; depth += 1) {
+    const next = [];
+    for (const node of level) {
+      if (!node || typeof node !== 'object') continue;
+      const kind = String(node.document_type || node.id_type || '').toUpperCase();
+      if (types.includes(kind) && node.name) return node;
+      for (const [key, value] of Object.entries(node)) {
+        if (!value || typeof value !== 'object') continue;
+        if (key.toLowerCase() === keyName && value.name) return value;
+        next.push(value);
+      }
+    }
+    level = next;
+  }
+  return null;
+}
+
+function isoDate(value) {
+  const v = String(value || '').trim();
+  let m = v.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return m[0];
+  m = v.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+  return m ? `${m[3]}-${m[2]}-${m[1]}` : null;
+}
+
+/** Field names only, never values, so a wrong mapping can be corrected from the log. */
+function fieldNames(root) {
+  const out = new Set();
+  const walk = (node, depth) => {
+    if (!node || typeof node !== 'object' || depth > 6) return;
+    for (const [k, v] of Object.entries(node)) {
+      if (!Array.isArray(node) && /^[A-Za-z_][A-Za-z0-9_]{0,50}$/.test(k)) out.add(k);
+      walk(v, depth + 1);
+    }
+  };
+  walk(root, 0);
+  return [...out].slice(0, 60).join(',');
+}
+
+/** Name, date of birth, address, photo and PAN from DigiLocker. Only the last 4 Aadhaar digits leave this function. */
+function readDigilocker(d) {
+  const status = String(d?.status || '').toLowerCase();
+  if (['failed', 'expired', 'rejected'].includes(status)) {
+    throw kycReject('KYC_SESSION_EXPIRED', 'DigiLocker was not completed. Please start again.');
+  }
+  if (!status) throw kycError('Digio KYC status missing');
+  const step = (d.actions || []).find((a) => a?.type === 'digilocker');
+  if (status === 'requested' || !step || !['success', 'approved', 'approval_pending'].includes(String(step.status || '').toLowerCase())) {
+    return { status: 'PENDING' };
+  }
+
+  const aadhaar = findDocument(step, ['AADHAAR', 'EAADHAAR'], 'aadhaar');
+  if (!aadhaar) throw kycError(`Digio reply has no Aadhaar details. Fields: ${fieldNames(step)}`);
+  const name = String(aadhaar.name).trim();
+  const dob = isoDate(aadhaar.dob);
+  const last4 = String(aadhaar.id_number || aadhaar.id_no || '').match(/(\d{4})$/)?.[1] || null;
+  if (!name || !dob || !last4) throw kycError(`Digio Aadhaar details are incomplete. Fields: ${fieldNames(aadhaar)}`);
+
+  const text = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const parts = aadhaar.current_address_details || aadhaar.permanent_address_details || aadhaar.address_information || {};
+  const pan = findDocument(step, ['PAN'], 'pan');
+  const panNo = String(pan?.id_number || pan?.id_no || '').trim().toUpperCase();
+  return {
+    status: 'DONE',
+    name,
+    dob,
+    gender: text(aadhaar.gender)?.charAt(0).toUpperCase() || null,
+    address: text(aadhaar.current_address) || text(aadhaar.permanent_address) || text(aadhaar.address),
+    addressMasked: [parts.district_or_city || parts.districtOrCity, parts.state].filter(Boolean).join(', ') || null,
+    last4,
+    photoBase64: text(aadhaar.image) || text(aadhaar.encoded_image),
+    ...(/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(panNo) ? { pan: panNo, panName: String(pan.name).trim() } : {}),
+  };
+}
+
+/**
+ * Udyam by number. Reply fields seen in the sandbox on 30 Dec 2026. Only the name, address and number are used: the reply also
+ * holds the owner's mobile, email, gender and social category, which must not be stored, shown or logged.
+ */
+function readUdyam(d, number) {
+  const text = (node, key) => String(node?.[key] ?? '').trim();
+  const name = text(d, 'Name of Enterprise');
+  if (!name) throw kycError('Digio Udyam reply has no enterprise name');
+  if (text(d, 'Udyam Registration Number').toUpperCase() !== number) throw kycError('Digio Udyam reply is for another number');
+  const seen = new Set();
+  const parts = [
+    'Flat/Door/Block No.', 'Name of Premises/ Building', 'Road/Street/Lane', 'Block', 'Village/Town', 'City', 'District', 'State', 'Pin',
+  ]
+    .map((key) => text(d, key))
+    .filter((v) => /[A-Za-z0-9]/.test(v) && !seen.has(v.toUpperCase()) && seen.add(v.toUpperCase()));
+  // The PIN is only in the unit list; it is used when that unit is in the same place
+  const unit = (Array.isArray(d['Unit(s) Details']) ? d['Unit(s) Details'] : []).find((u) =>
+    ['City', 'District'].every((key) => text(u, key).toUpperCase() === text(d, key).toUpperCase()));
+  const pin = text(unit, 'Pin');
+  if (/^\d{6}$/.test(pin) && !parts.join(' ').includes(pin)) parts.push(pin);
+  return { number, name, address: parts.join(', ') || null };
+}
+
+async function callUdyam(payload, ctx, cfg) {
+  if (getMissingConfig(VENDOR, 'business.verify', cfg).length || payload?.docType !== 'UDYAM' || !payload.number) {
+    throw kycError('Digio can look up only Udyam, by number', 'VENDOR_NOT_CONFIGURED');
+  }
+  let res;
+  try {
+    res = await vendorFetch(`${String(cfg.DIGIO_BASE_URL).trim().replace(/\/+$/, '')}/v3/client/kyc/fetch_id_data/UDYAMAADHAAR`, {
+      method: 'POST',
+      vendor: VENDOR,
+      timeoutMs: ctx.timeoutMs || 15000,
+      fetchFn: ctx.fetchFn || fetch,
+      headers: { Authorization: authHeader(cfg), 'Content-Type': 'application/json' },
+      body: { id_no: payload.number, unique_request_id: makeUuid() },
+    });
+  } catch (err) {
+    if ([400, 404, 422].includes(err?.httpStatus)) {
+      throw kycReject('BUSINESS_NOT_FOUND', 'No business was found for this number. Check it and try again.');
+    }
+    // Digio answers an unknown number with this 500 (seen 30 Dec 2026). A real outage can look the same, so the text covers both,
+    // and it does not count as a vendor failure: a few wrong numbers must not switch the check off for everyone.
+    if (err?.httpStatus === 500 && err.body?.code === 'SYSTEM_ERROR' && /fetching ID details/i.test(String(err.body?.message))) {
+      throw kycReject('BUSINESS_NOT_FOUND', 'No details came back for this number. Check the number, or try again in a few minutes.');
+    }
+    throw err;
+  }
+  return { ok: true, vendor: VENDOR, vendorRef: null, data: readUdyam(res.data, payload.number) };
+}
+
+async function callDigilocker(service, payload, ctx, cfg) {
+  if (getMissingConfig(VENDOR, service, cfg).length) throw kycError('Digio is not configured', 'VENDOR_NOT_CONFIGURED');
+  const base = String(cfg.DIGIO_BASE_URL).trim().replace(/\/+$/, '');
+  const post = async (path, body) =>
+    (await vendorFetch(`${base}${path}`, {
+      method: 'POST',
+      vendor: VENDOR,
+      timeoutMs: ctx.timeoutMs || 8000,
+      fetchFn: ctx.fetchFn || fetch,
+      headers: { Authorization: authHeader(cfg), 'Content-Type': 'application/json' },
+      body,
+    })).data;
+
+  if (service === 'digilocker.start') {
+    const identifier = String(payload?.identifier || '').trim();
+    if (!identifier) throw kycReject('EMAIL_REQUIRED', 'Verify your email first. Digio needs it for DigiLocker.');
+    const txn = `NDP${makeUuid().replaceAll('-', '').slice(0, 20)}`;
+    const d = await post('/client/kyc/v2/request/with_template', {
+      customer_identifier: identifier,
+      notify_customer: false,
+      reference_id: txn,
+      transaction_id: txn,
+      template_name: cfg.DIGIO_KYC_TEMPLATE || 'DIGILOCKER_AADHAAR_PAN',
+      expire_in_days: 1,
+      generate_access_token: true,
+    });
+    const id = String(d?.id || '');
+    if (!/^[A-Za-z0-9]{6,64}$/.test(id)) throw kycError('Digio request id missing');
+    const consentUrl = gatewayUrl(cfg, { id, txn, identifier, token: d.access_token?.id, redirectUrl: payload.redirectUrl });
+    return { ok: true, vendor: VENDOR, vendorRef: id, data: { kycSessionId: id, consentUrl, status: 'PENDING' } };
+  }
+
+  const id = String(payload?.kycSessionId || '');
+  const d = await post(`/client/kyc/v2/${encodeURIComponent(id)}/response`, {});
+  return { ok: true, vendor: VENDOR, vendorRef: id, data: readDigilocker(d) };
+}
+
 export async function callDigio(service, payload, ctx = {}) {
   const cfg = ctx.envConfig || env;
+  if (isKycService(service)) {
+    if (getServiceMode(service, cfg) === 'fake') return fakeResponse(service, payload);
+    if (service === 'digilocker.start' || service === 'digilocker.status') return callDigilocker(service, payload, ctx, cfg);
+    if (service === 'business.verify') return callUdyam(payload, ctx, cfg);
+    // Digio's other KYC replies are not mapped to our format yet. Fail instead of passing an unread reply.
+    throw new VendorError('Digio is not ready for real KYC calls', {
+      errorClass: ERROR_CLASS.TECHNICAL,
+      code: 'VENDOR_NOT_CONFIGURED',
+      vendor: VENDOR,
+      retryable: false,
+    });
+  }
   if (!isReal(cfg)) return fakeResponse(service, payload);
 
   const base = String(cfg.DIGIO_BASE_URL).replace(/\/+$/, '');

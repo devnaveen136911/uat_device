@@ -11,7 +11,9 @@
     "db:migrate": "node src/db/migrate.js",
     "db:seed-dev": "node src/db/seedDev.js",
     "vendor:route": "node src/scripts/vendorRoute.js",
-    "ops": "node src/scripts/ops.js"
+    "ops": "node src/scripts/ops.js",
+    "gridlines:check": "node src/scripts/gridlinesCheck.js",
+    "digio:check": "node src/scripts/digioCheck.js"
   },
   "engines": {
     "node": ">=20"

@@ -9,6 +9,7 @@ export const ERROR_CLASS = Object.freeze({
   TECHNICAL: 'TECHNICAL',
   BUSINESS: 'BUSINESS',
   BUG: 'BUG',
+  CONFIG_MISSING: 'CONFIG_MISSING', // call log only: vendor skipped because its settings are missing
 });
 
 export class VendorError extends Error {

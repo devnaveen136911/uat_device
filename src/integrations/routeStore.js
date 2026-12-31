@@ -19,8 +19,12 @@ export const DEFAULT_ROUTES = [
   { service: 'aadhaar.otp', vendor: 'digio', priority: 2, enabled: true, timeout_ms: 8000, max_retries: 1 },
   { service: 'aadhaar.verify', vendor: 'gridlines', priority: 1, enabled: true, timeout_ms: 8000, max_retries: 1 },
   { service: 'aadhaar.verify', vendor: 'digio', priority: 2, enabled: true, timeout_ms: 8000, max_retries: 1 },
+  { service: 'business.verify', vendor: 'digio', priority: 1, enabled: true, timeout_ms: 15000, max_retries: 0 },
+  { service: 'business.verify', vendor: 'gridlines', priority: 2, enabled: true, timeout_ms: 15000, max_retries: 0 },
   { service: 'bank.verify', vendor: 'gridlines', priority: 1, enabled: true, timeout_ms: 8000, max_retries: 1 },
+  { service: 'geo.reverse', vendor: 'gridlines', priority: 1, enabled: true, timeout_ms: 5000, max_retries: 0 },
   { service: 'face.match', vendor: 'gridlines', priority: 1, enabled: true, timeout_ms: 10000, max_retries: 1 },
+  { service: 'liveness.check', vendor: 'gridlines', priority: 1, enabled: true, timeout_ms: 10000, max_retries: 1 },
   { service: 'credit.pull', vendor: 'crif', priority: 1, enabled: true, timeout_ms: 10000, max_retries: 1 },
   { service: 'credit.pull', vendor: 'cibil', priority: 2, enabled: true, timeout_ms: 10000, max_retries: 1 },
   { service: 'esign.start', vendor: 'digio', priority: 1, enabled: true, timeout_ms: 8000, max_retries: 1 },
@@ -66,7 +70,9 @@ export async function getRoutesForService(service) {
     }
   }
 
-  return routeCache.rows
+  // A service missing from the table (new code, migration not run yet) uses the default routes.
+  const known = routeCache.rows.some((r) => r.service === service);
+  return (known ? routeCache.rows : DEFAULT_ROUTES)
     .filter((r) => r.service === service && Boolean(r.enabled))
     .sort((a, b) => Number(a.priority) - Number(b.priority));
 }

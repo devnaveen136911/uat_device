@@ -14,6 +14,49 @@ export function isValidGstin(gstin) {
   return GSTIN_RE.test(String(gstin || '').trim().toUpperCase());
 }
 
+/** Returns YYYY-MM-DD for a real past date, else null. */
+export function parseDob(value) {
+  const m = String(value || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  const real = d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]);
+  return real && d.getUTCFullYear() >= 1900 && d.getTime() < Date.now() ? m[0] : null;
+}
+
+export function isAdult(dob, now = new Date()) {
+  const [y, m, d] = String(dob).split('-').map(Number);
+  const birthdayPassed = now.getMonth() + 1 > m || (now.getMonth() + 1 === m && now.getDate() >= d);
+  return now.getFullYear() - y - (birthdayPassed ? 0 : 1) >= 18;
+}
+
+const BASE36 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+
+/** The last GSTIN character is calculated from the first 14, so a typing mistake shows without asking anyone. */
+export function gstinCheckChar(first14) {
+  let sum = 0;
+  [...first14].forEach((ch, i) => {
+    const product = BASE36.indexOf(ch) * (i % 2 === 0 ? 1 : 2);
+    sum += Math.floor(product / 36) + (product % 36);
+  });
+  return BASE36[(36 - (sum % 36)) % 36];
+}
+
+export function hasValidGstinChecksum(gstin) {
+  const s = String(gstin || '').trim().toUpperCase();
+  return isValidGstin(s) && gstinCheckChar(s.slice(0, 14)) === s[14];
+}
+
+/** Udyam (MSME) registration number, like UDYAM-GJ-01-0012345. */
+export function isValidUdyam(value) {
+  return /^UDYAM-[A-Z]{2}-\d{2}-\d{7}$/.test(String(value || '').trim().toUpperCase());
+}
+
+/** Shop Act (Gumasta) numbers differ by state, so only the general shape is checked. */
+export function isValidShopActNo(value) {
+  const v = String(value || '').trim();
+  return /^[A-Za-z0-9][A-Za-z0-9 ./()-]{2,49}$/.test(v) && /\d/.test(v);
+}
+
 export function isValidAadhaar(aadhaar) {
   return AADHAAR_RE.test(String(aadhaar || '').replace(/\D/g, ''));
 }

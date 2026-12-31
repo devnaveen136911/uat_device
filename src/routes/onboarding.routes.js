@@ -3,9 +3,10 @@ import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { env } from '../config/env.js';
 import { callVendor } from '../integrations/gateway.js';
+import { getServiceMode } from '../integrations/modes.js';
 import { authenticateOnboarding, signAccessToken } from '../middleware/auth.js';
 import { idempotency } from '../middleware/idempotency.js';
-import { kycRateLimit } from '../middleware/rateLimit.js';
+import { kycRateLimit, kycStatusLimit } from '../middleware/rateLimit.js';
 import { photoUpload, requireLivePhoto } from '../middleware/upload.js';
 import { createRefreshToken } from '../repositories/authRepo.js';
 import {
@@ -24,17 +25,23 @@ import {
   updateDraft,
   updateKycSessionStatus,
 } from '../repositories/onboardingRepo.js';
+import { checkSelfie, isAllowedRedirect, saveKycPhoto } from '../services/kycService.js';
 import { savePhotoBuffer } from '../services/photoStore.js';
 import { setRefreshCookie } from '../utils/cookies.js';
 import { makeOpaqueToken, makeUuid, sha256 } from '../utils/crypto.js';
 import { asyncHandler, sendFail, sendOk } from '../utils/envelope.js';
-import { mapRetailer } from '../utils/format.js';
+import { mapRetailer, safeJsonParse } from '../utils/format.js';
 import {
   fuzzyNameScore,
+  hasValidGstinChecksum,
+  isAdult,
   isValidAadhaar,
   isValidGstin,
   isValidIfsc,
   isValidPan,
+  isValidShopActNo,
+  isValidUdyam,
+  parseDob,
 } from '../utils/validation.js';
 
 export const onboardingRouter = Router();
@@ -70,6 +77,56 @@ const ALLOWED_STEPS = new Set([
   'done',
 ]);
 
+/** Accepts a shop location only when it is a real position within 200 m (Naveen, 30 Dec 2026; was 50 m). */
+const MAX_LOCATION_ACCURACY_M = 200;
+function readShopLocation(loc) {
+  if (!loc || [loc.lat, loc.lng, loc.accuracy].some((v) => v === null || v === undefined || v === '')) return null;
+  const [lat, lng, accuracy] = [Number(loc.lat), Number(loc.lng), Number(loc.accuracy)];
+  if (![lat, lng, accuracy].every(Number.isFinite)) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180 || accuracy < 0 || accuracy > MAX_LOCATION_ACCURACY_M) return null;
+  return { lat, lng, accuracy, at: new Date().toISOString() };
+}
+
+/** Business documents that can be fetched by number. proofType is the name used in the app. */
+export const BUSINESS_DOCS = {
+  UDYAM: { proofType: 'Udyam / MSME registration', isValid: isValidUdyam, hint: 'Enter the Udyam number like UDYAM-GJ-01-0012345.' },
+  SHOP_ACT: { proofType: 'Gumasta / Shop Act licence', isValid: isValidShopActNo, hint: 'Enter the registration number as on the certificate.' },
+};
+
+/** True only when the business was found through the owner's own PAN. A typed number proves nothing about the owner. */
+export function isBusinessLinked(data) {
+  const { business, pan } = data.noGst || {};
+  return Boolean(business?.verified && !business.practice && business.panMatched && business.checkedPan === pan);
+}
+
+/** Steps that are still open, with the words shown to the retailer. The app checks too, but this is the real gate. */
+export function findMissing(data) {
+  const missing = [];
+  const need = (ok, key, label) => { if (!ok) missing.push({ key, label }); };
+  const shop = data.shop || {};
+  const proofs = (data.noGst?.proofs || []).filter((p) => p.type && p.photoId);
+
+  need(data.email && data.emailVerified, 'email', 'email');
+  if (data.hasGst) {
+    need(data.gst?.gstin && data.gst?.status === 'ACTIVE', 'gst', 'GST verification');
+  } else {
+    // A PAN still waiting for its check may be submitted, but only to manual review
+    need(data.noGst?.pan && (data.noGst.panVerified || data.noGst.panPending), 'pan', 'PAN verification');
+    need(proofs.length >= 1, 'proofs', 'one business document');
+  }
+  need(data.owner?.verified, 'owner_kyc', 'owner KYC');
+  need(data.owner?.selfiePhotoId, 'selfie', 'owner selfie');
+  need(data.bank?.verified, 'bank', 'bank account');
+  need(['board', 'front', 'inside'].every((k) => shop.photos?.[k]), 'shop_photos', 'shop photos');
+  need(
+    readShopLocation(shop.location) || (shop.manualAddress === true && String(shop.address || '').trim().length >= 10),
+    'shop_location',
+    'shop location or address',
+  );
+  need((shop.brands || []).length > 0, 'brands', 'brands you sell');
+  return missing;
+}
+
 function applyDraftWhitelist(current, patch = {}) {
   const next = structuredClone(current);
   if (patch.step !== undefined) {
@@ -85,14 +142,22 @@ function applyDraftWhitelist(current, patch = {}) {
 
   if (patch.noGst && typeof patch.noGst === 'object') {
     next.noGst = { ...(next.noGst || { proofs: [] }) };
-    if (patch.noGst.shopName !== undefined) next.noGst.shopName = String(patch.noGst.shopName).slice(0, 150);
-    if (patch.noGst.address !== undefined) next.noGst.address = String(patch.noGst.address).slice(0, 300);
+    // Once fetched from the government record, the shop name and address cannot be typed over
+    const locked = Boolean(next.noGst.business?.verified);
+    if (!locked && patch.noGst.shopName !== undefined) next.noGst.shopName = String(patch.noGst.shopName).slice(0, 150);
+    if (!locked && patch.noGst.address !== undefined) next.noGst.address = String(patch.noGst.address).slice(0, 300);
     if (Array.isArray(patch.noGst.proofs)) {
       const existing = new Map((next.noGst.proofs || []).map((p) => [p.photoId || p.type, p]));
       next.noGst.proofs = patch.noGst.proofs.map((p) => ({
         type: String(p.type || '').slice(0, 40),
         ...(p.photoId && existing.get(p.photoId) ? { photoId: p.photoId } : {}),
       }));
+      // The fetched details belong to one document; without it they no longer count
+      const doc = BUSINESS_DOCS[next.noGst.business?.docType];
+      if (doc && !next.noGst.proofs.some((p) => p.type === doc.proofType)) {
+        const { business, shopName, address, ...rest } = next.noGst;
+        next.noGst = rest;
+      }
     }
   }
 
@@ -104,8 +169,10 @@ function applyDraftWhitelist(current, patch = {}) {
     next.shop = { ...(next.shop || { photos: {}, brands: [] }) };
     if (patch.shop.address !== undefined) next.shop.address = String(patch.shop.address).slice(0, 300);
     if (patch.shop.manualAddress !== undefined) {
-      next.shop.manualAddress = String(patch.shop.manualAddress).slice(0, 300);
+      next.shop.manualAddress = patch.shop.manualAddress === true || patch.shop.manualAddress === 'true';
     }
+    const location = readShopLocation(patch.shop.location);
+    if (location) next.shop.location = location;
     if (Array.isArray(patch.shop.brands)) {
       next.shop.brands = patch.shop.brands.slice(0, 20).map((b) => String(b).slice(0, 40));
     }
@@ -212,6 +279,10 @@ onboardingRouter.post(
     if (!isValidGstin(gstin)) {
       return sendFail(res, 422, 'GSTIN_NOT_FOUND', 'Enter a valid 15-character GSTIN.', req);
     }
+    // Real calls cost money, so a typing mistake is caught here first
+    if (getServiceMode('gst.verify') === 'real' && !hasValidGstinChecksum(gstin)) {
+      return sendFail(res, 422, 'GSTIN_NOT_FOUND', 'This GSTIN has a typing mistake. Check it and try again.', req);
+    }
     const { row, data } = await loadDraft(req);
     const result = await callVendor(
       'gst.verify',
@@ -221,8 +292,12 @@ onboardingRouter.post(
     if (!result.ok) {
       return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
     }
-    if (String(result.data?.status || '').toUpperCase() === 'CANCELLED') {
+    const gstStatus = String(result.data?.status || '').toUpperCase();
+    if (gstStatus === 'CANCELLED') {
       return sendFail(res, 422, 'GSTIN_CANCELLED', 'This GSTIN is cancelled and cannot be used.', req);
+    }
+    if (gstStatus !== 'ACTIVE') {
+      return sendFail(res, 422, 'GSTIN_CANCELLED', 'This GSTIN is not active and cannot be used.', req);
     }
 
     const gst = {
@@ -230,10 +305,11 @@ onboardingRouter.post(
       tradeName: result.data.tradeName || null,
       legalName: result.data.legalName || null,
       address: result.data.address || null,
-      status: result.data.status || 'ACTIVE',
+      constitution: result.data.constitution || null,
+      status: gstStatus,
       pan: result.data.pan || gstin.slice(2, 12),
     };
-    const next = { ...data, hasGst: true, gst };
+    const next = { ...forOwner(data, gst.pan), hasGst: true, gst };
     await updateDraft({ draftId: row.draft_id, step: next.step, hasGst: true, data: next });
     return sendOk(res, gst);
   }),
@@ -249,12 +325,27 @@ onboardingRouter.post(
     if (!isValidPan(pan)) {
       return sendFail(res, 422, 'PAN_INVALID', 'Enter a valid 10-character PAN.', req);
     }
+    const name = String(req.body?.name || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+    const dob = parseDob(req.body?.dob);
+    if (dob && !isAdult(dob)) {
+      return sendFail(res, 422, 'VALIDATION_ERROR', 'The shop owner must be 18 or older.', req);
+    }
     const { row, data } = await loadDraft(req);
+    // The owner's own DigiLocker details are used when we already have them, so nothing is typed
+    const known = !name && data.owner?.verified && data.owner?.kycReal ? data.owner : null;
+    const details = known ? { name: known.name, dob: known.dob } : { ...(name ? { name } : {}), ...(dob ? { dob } : {}) };
     const result = await callVendor(
       'pan.verify',
-      { pan },
+      { pan, ...details },
       { requestId: req.id, applicationId: `draft_${row.draft_id}`, idempotencyKey: req.get('Idempotency-Key') },
     );
+    const mustWait = result.code === 'PAN_DETAILS_REQUIRED' || (known && result.code === 'PAN_DETAILS_MISMATCH');
+    if (!result.ok && mustWait) {
+      // This kind of PAN check needs name and date of birth. They come from the owner's Aadhaar step.
+      const waiting = { ...(data.noGst || { proofs: [] }), pan, panName: null, panVerified: false, panPending: true };
+      await updateDraft({ draftId: row.draft_id, step: data.step, hasGst: data.hasGst, data: { ...forOwner(data, pan), noGst: waiting } });
+      return sendOk(res, { pan, panName: null, status: 'PENDING' });
+    }
     if (!result.ok) {
       return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
     }
@@ -265,13 +356,195 @@ onboardingRouter.post(
       status: result.data.status || 'VALID',
     };
     const next = {
-      ...data,
-      noGst: { ...(data.noGst || { proofs: [] }), pan: panOut.pan, panName: panOut.panName, panVerified: true },
+      ...forOwner(data, panOut.pan),
+      noGst: { ...(data.noGst || { proofs: [] }), pan: panOut.pan, panName: panOut.panName, panVerified: true, panPending: false, panFromOwner: Boolean(known) },
     };
     await updateDraft({ draftId: row.draft_id, step: next.step, hasGst: next.hasGst, data: next });
     return sendOk(res, panOut);
   }),
 );
+
+/** GET /api/v1/onboarding/kyc-options: which owner KYC screen the app shows, and whether Udyam is found by PAN */
+onboardingRouter.get('/kyc-options', (_req, res) =>
+  sendOk(res, {
+    ownerKyc: getServiceMode('digilocker.start') === 'real' ? 'DIGILOCKER' : 'AADHAAR_OTP',
+    udyamByPan: getServiceMode('business.verify') === 'real' && Boolean(env.GRIDLINES_UDYAM_PAN_PATH),
+  }),
+);
+
+/** POST /api/v1/onboarding/owner/reset: the owner's Aadhaar and selfie are done again */
+onboardingRouter.post(
+  '/owner/reset',
+  asyncHandler(async (req, res) => {
+    const { row, data } = await loadDraft(req);
+    if (data.application) return sendFail(res, 409, 'STEP_NOT_ALLOWED', 'This application is already submitted.', req);
+    // A PAN proved by the old Aadhaar has to be proved again
+    const noGst = data.noGst?.panFromOwner
+      ? { ...data.noGst, panName: null, panVerified: false, panPending: true, panFromOwner: false }
+      : data.noGst;
+    const next = { ...data, owner: {}, noGst };
+    const saved = await updateDraft({ draftId: row.draft_id, step: next.step, hasGst: next.hasGst, data: next });
+    return sendOk(res, formatDraftRow(saved));
+  }),
+);
+
+/** Another PAN or GSTIN means another owner: the old owner KYC and bank account must not be reused. */
+function forOwner(data, pan) {
+  const before = data.hasGst ? data.gst?.pan : data.noGst?.pan;
+  return before && before !== pan ? { ...data, owner: {}, bank: {}, manualReviewFlag: false } : data;
+}
+
+/**
+ * POST /api/v1/onboarding/business/verify: shop name and address from the Udyam or Shop Act record.
+ * Udyam needs no number: the verified PAN is used. More than one registration -> { choose: [numbers] }.
+ */
+onboardingRouter.post(
+  '/business/verify',
+  kycRateLimit,
+  idempotency({ required: true }),
+  asyncHandler(async (req, res) => {
+    const docType = String(req.body?.docType || '');
+    const doc = Object.hasOwn(BUSINESS_DOCS, docType) ? BUSINESS_DOCS[docType] : null;
+    if (!doc) return sendFail(res, 400, 'VALIDATION_ERROR', 'Choose Udyam or Shop Act.', req);
+    const number = String(req.body?.number || '').trim().toUpperCase();
+    const byPan = docType === 'UDYAM' && !number;
+    if (!byPan && !doc.isValid(number)) return sendFail(res, 422, 'BUSINESS_NUMBER_INVALID', doc.hint, req);
+    const state = String(req.body?.state || '').trim().slice(0, 60);
+    if (docType === 'SHOP_ACT' && !/^[A-Za-z][A-Za-z &]{2,59}$/.test(state)) {
+      return sendFail(res, 422, 'VALIDATION_ERROR', 'Choose the state that gave the certificate.', req);
+    }
+
+    const { row, data } = await loadDraft(req);
+    if (!data.noGst?.pan) return sendFail(res, 409, 'STEP_NOT_ALLOWED', 'Verify the owner PAN first.', req);
+    const meta = { requestId: req.id, applicationId: `draft_${row.draft_id}`, idempotencyKey: req.get('Idempotency-Key') };
+    const known = data.noGst.udyamByPan;
+    const panNumbers = known?.pan === data.noGst.pan ? known.numbers : [];
+    const ask = byPan ? { docType, pan: data.noGst.pan } : { docType, number, ...(docType === 'SHOP_ACT' ? { state } : {}) };
+    const real = getServiceMode('business.verify') === 'real';
+    if (real && docType === 'SHOP_ACT' && !env.GRIDLINES_SHOP_PATH) {
+      return sendFail(res, 503, 'SERVICE_BUSY', 'Shop Act details cannot be fetched yet.', req);
+    }
+    // Digio finds Udyam by number only; the PAN lookup and Shop Act are at Gridlines
+    const numberVendor = real && !env.GRIDLINES_UDYAM_PATH ? 'digio' : undefined;
+    let result = await callVendor('business.verify', ask, { ...meta, vendor: byPan || docType === 'SHOP_ACT' ? 'gridlines' : numberVendor });
+    let udyamByPan = known;
+    if (result.ok && result.data.numbers) {
+      const { numbers } = result.data;
+      udyamByPan = { pan: data.noGst.pan, numbers };
+      if (numbers.length > 1) {
+        await updateDraft({ draftId: row.draft_id, step: data.step, hasGst: data.hasGst, data: { ...data, noGst: { ...data.noGst, udyamByPan } } });
+        return sendOk(res, { choose: numbers });
+      }
+      result = await callVendor('business.verify', { docType, number: numbers[0] }, { ...meta, vendor: numberVendor });
+    }
+    if (!result.ok) {
+      return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
+    }
+    const { name, address } = result.data;
+    if (!name) return sendFail(res, 503, 'SERVICE_BUSY', 'Shop details could not be read. Please try again.', req);
+
+    const business = {
+      docType,
+      number: result.data.number || number,
+      name: String(name).slice(0, 150),
+      address: address ? String(address).slice(0, 300) : null,
+      panMatched: byPan || (docType === 'UDYAM' && panNumbers.includes(number)),
+      checkedPan: data.noGst.pan,
+      verified: true,
+      // Practice data must never look like a real record
+      practice: getServiceMode('business.verify') !== 'real',
+    };
+    const next = { ...data, noGst: { ...data.noGst, udyamByPan, business, shopName: business.name, address: business.address || '' } };
+    await updateDraft({ draftId: row.draft_id, step: next.step, hasGst: next.hasGst, data: next });
+    const { checkedPan, panMatched, ...shown } = business;
+    return sendOk(res, shown);
+  }),
+);
+
+/**
+ * Finishes a waiting PAN check with the name and date of birth from the owner's own Aadhaar.
+ * Practice (fake) Aadhaar details are never used for this. Returns the new noGst part and a message, if any.
+ */
+async function finishPanCheck({ row, data, kyc, kycReal, requestId }) {
+  const noGst = data.noGst || {};
+  const samePan = data.hasGst ? data.gst?.pan : noGst.pan;
+  if (kycReal && kyc?.pan && samePan) {
+    // The PAN came from the owner's DigiLocker, issued by the Income Tax Department
+    if (kyc.pan !== samePan) {
+      return {
+        noGst,
+        panIssue: data.hasGst
+          ? 'The PAN in DigiLocker is different from the PAN of this GSTIN. Our team will check it.'
+          : 'The PAN in DigiLocker is different from the PAN entered. Go back and enter the correct PAN.',
+        panBlocks: !data.hasGst,
+      };
+    }
+    if (!data.hasGst && !noGst.panVerified) {
+      return { noGst: { ...noGst, panName: kyc.panName || kyc.name, panVerified: true, panPending: false, panFromOwner: true } };
+    }
+    return { noGst };
+  }
+  if (data.hasGst || !noGst.panPending || !noGst.pan || !kycReal || !kyc?.name || !kyc?.dob) return { noGst };
+  const result = await callVendor(
+    'pan.verify',
+    { pan: noGst.pan, name: kyc.name, dob: kyc.dob },
+    { requestId, applicationId: `draft_${row.draft_id}` },
+  );
+  if (result.ok) {
+    return { noGst: { ...noGst, panName: result.data.panName || kyc.name, panVerified: true, panPending: false, panFromOwner: true } };
+  }
+  if (result.code === 'PAN_NOT_FOUND') {
+    return {
+      noGst: { ...noGst, pan: '', panName: null, panVerified: false, panPending: false },
+      panIssue: 'The PAN entered is not valid. Go back and enter the correct PAN.',
+      panBlocks: true,
+    };
+  }
+  // Different spelling or a busy service: stays waiting, so a person checks it before approval
+  return { noGst };
+}
+
+/** Saves the owner's verified Aadhaar details in the draft and returns what the app may show. */
+async function saveOwnerKyc({ row, data: before, kycSessionId, kyc, kycPhotoId = null, kycReal, requestId }) {
+  const { noGst, panIssue, panBlocks } = await finishPanCheck({ row, data: before, kyc, kycReal, requestId });
+  const data = { ...before, noGst };
+  const panWaiting = !data.hasGst && !data.noGst?.panVerified;
+  const aadhaarName = kyc?.name || null;
+  const referenceName = data.hasGst ? data.gst?.legalName || data.gst?.tradeName : data.noGst?.panName;
+  const matchScore = referenceName && aadhaarName ? fuzzyNameScore(aadhaarName, referenceName) : 100;
+  const nameMatchesPan = matchScore >= 80 && !panWaiting && !panIssue;
+  const shown = {
+    name: aadhaarName,
+    dob: kyc?.dob || null,
+    gender: kyc?.gender || null,
+    addressMasked: kyc?.addressMasked || null,
+    nameMatchesPan,
+    ...(kyc?.last4 ? { last4: kyc.last4 } : {}),
+    practice: !kycReal,
+    ...(panIssue ? { panIssue, panBlocks: Boolean(panBlocks) } : {}),
+  };
+  const { last4, panIssue: _issue, panBlocks: _blocks, ...stored } = shown;
+
+  const next = {
+    ...data,
+    manualReviewFlag: !nameMatchesPan,
+    owner: {
+      ...(data.owner || {}),
+      ...stored,
+      kycReal: Boolean(kycReal),
+      ...(kyc?.last4 ? { aadhaarLast4: kyc.last4 } : {}),
+      verified: true,
+      nameMatchScore: matchScore,
+    },
+  };
+  await updateDraft({ draftId: row.draft_id, step: next.step, hasGst: next.hasGst, data: next });
+  await updateKycSessionStatus({
+    kycSessionId,
+    status: 'DONE',
+    resultSummary: { verified: true, matchScore, nameMatchesPan, ...(kycPhotoId ? { kycPhotoId } : {}) },
+  });
+  return shown;
+}
 
 /** POST /api/v1/onboarding/owner/aadhaar/otp (full Aadhaar never stored!) */
 onboardingRouter.post(
@@ -339,40 +612,86 @@ onboardingRouter.post(
       return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
     }
 
-    const aadhaarName = result.data?.name || null;
-    const referenceName = data.hasGst ? data.gst?.legalName || data.gst?.tradeName : data.noGst?.panName;
-    const matchScore = referenceName && aadhaarName ? fuzzyNameScore(aadhaarName, referenceName) : 100;
-    const nameMatchesPan = matchScore >= 80;
+    return sendOk(res, await saveOwnerKyc({
+      row, data, kycSessionId, kyc: result.data, kycReal: getServiceMode('aadhaar.verify') === 'real', requestId: req.id,
+    }));
+  }),
+);
 
-    await updateKycSessionStatus({
+/** POST /api/v1/onboarding/owner/digilocker */
+onboardingRouter.post(
+  '/owner/digilocker',
+  kycRateLimit,
+  idempotency({ required: true }),
+  asyncHandler(async (req, res) => {
+    const { row, data } = await loadDraft(req);
+    if (!isAllowedRedirect(req.body?.redirectUrl, { host: req.get('host') })) {
+      return sendFail(res, 400, 'VALIDATION_ERROR', 'The return page is not allowed.', req);
+    }
+    const result = await callVendor(
+      'digilocker.start',
+      { redirectUrl: req.body?.redirectUrl, identifier: data.emailVerified ? data.email : null },
+      { requestId: req.id, applicationId: `draft_${row.draft_id}`, vendor: env.DIGILOCKER_VENDOR || undefined },
+    );
+    if (!result.ok) {
+      return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
+    }
+    const kycSessionId = result.data?.kycSessionId || `dl_${makeUuid()}`;
+    await createKycSession({
       kycSessionId,
-      status: 'DONE',
-      resultSummary: { verified: true, matchScore, nameMatchesPan },
+      ownerType: 'ONBOARDING',
+      ownerRef: row.draft_id,
+      step: 'DIGILOCKER',
+      vendor: result.vendor,
+      vendorRef: result.vendorRef,
+      status: 'PENDING',
     });
+    return sendOk(res, { kycSessionId, consentUrl: result.data?.consentUrl || null });
+  }),
+);
 
-    const next = {
-      ...data,
-      manualReviewFlag: !nameMatchesPan,
-      owner: {
-        ...(data.owner || {}),
-        name: aadhaarName,
-        dob: result.data?.dob || null,
-        gender: result.data?.gender || null,
-        addressMasked: result.data?.addressMasked || null,
-        verified: true,
-        nameMatchScore: matchScore,
-        nameMatchesPan,
-      },
-    };
-    await updateDraft({ draftId: row.draft_id, step: next.step, hasGst: next.hasGst, data: next });
+/** GET /api/v1/onboarding/owner/digilocker/:kycSessionId */
+onboardingRouter.get(
+  '/owner/digilocker/:kycSessionId',
+  kycStatusLimit,
+  asyncHandler(async (req, res) => {
+    const { row, data } = await loadDraft(req);
+    const kycSessionId = String(req.params.kycSessionId || '');
+    const sess = await getKycSession(kycSessionId);
+    if (
+      !sess ||
+      sess.owner_type !== 'ONBOARDING' ||
+      sess.step !== 'DIGILOCKER' ||
+      String(sess.owner_ref) !== String(row.draft_id)
+    ) {
+      return sendFail(res, 404, 'NOT_FOUND', 'KYC session not found.', req);
+    }
+    // The Aadhaar data can be read only once, so a finished session answers from what we saved
+    if (sess.status === 'DONE' && safeJsonParse(sess.result_summary_json, {})?.verified && data.owner?.verified) {
+      const { name, dob, gender, addressMasked, nameMatchesPan } = data.owner;
+      return sendOk(res, { status: 'DONE', name, dob, gender, addressMasked, nameMatchesPan, last4: data.owner.aadhaarLast4 || null });
+    }
 
-    return sendOk(res, {
-      name: aadhaarName,
-      dob: result.data?.dob || null,
-      gender: result.data?.gender || null,
-      addressMasked: result.data?.addressMasked || null,
-      nameMatchesPan,
+    const result = await callVendor(
+      'digilocker.status',
+      { kycSessionId },
+      { requestId: req.id, applicationId: `draft_${row.draft_id}`, vendor: sess.vendor || undefined },
+    );
+    if (!result.ok) {
+      return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
+    }
+    if (result.data?.status !== 'DONE') return sendOk(res, { status: 'PENDING' });
+
+    const kycPhotoId = await saveKycPhoto({
+      photoBase64: result.data.photoBase64,
+      ownerType: 'ONBOARDING',
+      ownerRef: row.draft_id,
+      requestId: req.id,
     });
+    const saved = await saveOwnerKyc({
+      row, data, kycSessionId, kyc: result.data, kycPhotoId, kycReal: getServiceMode('digilocker.status') === 'real', requestId: req.id,
+    });
+    return sendOk(res, { status: 'DONE', ...saved });
   }),
 );
 
@@ -405,20 +724,26 @@ onboardingRouter.post(
       accuracy: req.body?.accuracy,
     });
 
-    const match = await callVendor(
-      'face.match',
-      { imageBase64: req.file.buffer.toString('base64') },
-      { requestId: req.id, applicationId: `draft_${row.draft_id}` },
-    );
-    if (!match.ok) {
-      return sendFail(res, match.status || 503, match.code || 'SERVICE_BUSY', match.message, req);
+    const check = await checkSelfie({
+      selfieBuffer: req.file.buffer,
+      ownerType: 'ONBOARDING',
+      ownerRef: row.draft_id,
+      meta: { requestId: req.id, applicationId: `draft_${row.draft_id}` },
+    });
+    if (!check.ok) {
+      return sendFail(res, check.status || 503, check.code || 'SERVICE_BUSY', check.message, req);
     }
 
-    const faceScore = Number(match.data?.faceScore ?? 0);
-    const matched = Boolean(match.data?.matched);
+    const { faceScore, matched } = check;
     const next = {
       ...data,
-      owner: { ...(data.owner || {}), selfiePhotoId: saved.photoId, selfieUrl: saved.url, faceScore },
+      // A photo that did not match must not count as the owner's selfie
+      owner: {
+        ...(data.owner || {}),
+        selfiePhotoId: matched ? saved.photoId : null,
+        selfieUrl: matched ? saved.url : null,
+        faceScore: matched ? faceScore : null,
+      },
     };
     await updateDraft({ draftId: row.draft_id, step: next.step, hasGst: next.hasGst, data: next });
 
@@ -473,16 +798,7 @@ onboardingRouter.post(
       next.shop = {
         ...(next.shop || {}),
         photos: { ...(next.shop?.photos || {}), [kind]: saved.photoId },
-        ...(req.body?.lat != null && req.body?.lng != null
-          ? {
-              location: {
-                lat: Number(req.body.lat),
-                lng: Number(req.body.lng),
-                accuracy: req.body.accuracy != null ? Number(req.body.accuracy) : null,
-                at: req.body.capturedAt || new Date().toISOString(),
-              },
-            }
-          : {}),
+        location: next.shop?.location || readShopLocation(req.body),
       };
     }
     await updateDraft({ draftId: row.draft_id, step: next.step, hasGst: next.hasGst, data: next });
@@ -514,21 +830,29 @@ onboardingRouter.post(
     }
 
     const accountLast4 = accountNo.slice(-4);
-    const nameAtBank = result.data?.nameAtBank || holder || null;
+    const nameAtBank = result.data?.nameAtBank || null;
+    if (!nameAtBank) {
+      return sendFail(res, 503, 'SERVICE_BUSY', 'Bank check could not be completed. Please try again.', req);
+    }
     const nameMatchScore =
-      result.data?.nameMatchScore ?? (holder && nameAtBank ? fuzzyNameScore(holder, nameAtBank) : 95);
+      result.data?.nameMatchScore ?? fuzzyNameScore(holder, nameAtBank);
 
     const bankOut = {
       holder,
       ifsc,
-      bankName: IFSC_CACHE.get(ifsc)?.bankName || data.bank?.bankName || 'State Bank of India',
-      branch: IFSC_CACHE.get(ifsc)?.branch || data.bank?.branch || 'Main Branch',
+      bankName: result.data?.bankName || IFSC_CACHE.get(ifsc)?.bankName || data.bank?.bankName || 'State Bank of India',
+      branch: result.data?.branch || IFSC_CACHE.get(ifsc)?.branch || data.bank?.branch || 'Main Branch',
       accountLast4,
       verified: true,
       nameAtBank,
       nameMatchScore,
     };
-    const next = { ...data, bank: bankOut };
+    const next = {
+      ...data,
+      bank: bankOut,
+      // Holder name far from the bank's name: a person checks it before approval
+      manualReviewFlag: Boolean(data.manualReviewFlag) || nameMatchScore < 80,
+    };
     await updateDraft({ draftId: row.draft_id, step: next.step, hasGst: next.hasGst, data: next });
     return sendOk(res, { accountLast4, nameAtBank, nameMatchScore });
   }),
@@ -543,24 +867,23 @@ onboardingRouter.post(
       return sendFail(res, 400, 'VALIDATION_ERROR', 'Please accept the terms to submit.', req);
     }
     const { row, data } = await loadDraft(req);
-    const missing = [];
-    if (data.hasGst && !data.gst?.gstin) missing.push('gst');
-    if (!data.hasGst && !data.noGst?.panVerified) missing.push('pan');
-    if (!data.owner?.verified) missing.push('owner_kyc');
-    if (!data.owner?.selfiePhotoId) missing.push('selfie');
-    if (!data.bank?.verified) missing.push('bank');
-
+    const missing = findMissing(data);
     if (missing.length > 0) {
-      return sendFail(res, 422, 'DRAFT_INCOMPLETE', 'Please complete all required onboarding steps.', req, {
-        missing,
+      return sendFail(res, 422, 'DRAFT_INCOMPLETE', `Please complete: ${missing.map((m) => m.label).join(', ')}.`, req, {
+        missing: missing.map((m) => m.key),
       });
     }
+    // The GSTIN or PAN may have changed after the owner's KYC, so the names are compared again here
+    const businessName = data.hasGst ? data.gst?.legalName || data.gst?.tradeName : data.noGst?.panName;
+    const namesDiffer = Boolean(businessName && data.owner?.name) && fuzzyNameScore(data.owner.name, businessName) < 80;
+    const needsManualReview =
+      Boolean(data.manualReviewFlag) || namesDiffer || (!data.hasGst && (!data.noGst?.panVerified || !isBusinessLinked(data))) || !readShopLocation(data.shop?.location);
 
     const appNo = `APP-${Date.now().toString().slice(-6)}`;
     const appRow = await createApplication({
       appNo,
       draftId: row.draft_id,
-      manualReviewFlag: Boolean(data.manualReviewFlag),
+      manualReviewFlag: needsManualReview,
     });
 
     const application = {
@@ -789,13 +1112,15 @@ ifscRouter.get('/:ifsc', authenticateOnboarding, (req, res) => {
 });
 
 /** GET /api/v1/geo/reverse?lat=&lng= */
-geoRouter.get('/reverse', authenticateOnboarding, (req, res) => {
+geoRouter.get('/reverse', authenticateOnboarding, asyncHandler(async (req, res) => {
   const lat = Number(req.query.lat);
   const lng = Number(req.query.lng);
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
     return sendFail(res, 400, 'VALIDATION_ERROR', 'Valid lat and lng coordinates are required.', req);
   }
+  // The address is a help only: without it the position itself is still saved
+  const found = getServiceMode('geo.reverse') === 'real' ? await callVendor('geo.reverse', { lat, lng }, { requestId: req.id }) : null;
   return sendOk(res, {
-    address: `Shop location near ${lat.toFixed(4)}, ${lng.toFixed(4)}`,
+    address: (found?.ok && found.data.address?.slice(0, 300)) || `Shop location near ${lat.toFixed(4)}, ${lng.toFixed(4)}`,
   });
-});
+}));

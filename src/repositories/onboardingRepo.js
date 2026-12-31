@@ -157,6 +157,21 @@ export async function getKycSession(kycSessionId) {
   return res.recordset[0] || null;
 }
 
+/** Latest finished KYC session of one kind, for example the DigiLocker one that holds the KYC photo id. */
+export async function getLatestDoneKycSession({ ownerType, ownerRef, step }) {
+  const res = await query(
+    `SELECT TOP 1 * FROM dbo.kyc_session
+     WHERE owner_type = @ownerType AND owner_ref = @ownerRef AND step = @step AND status = 'DONE'
+     ORDER BY updated_at DESC`,
+    {
+      ownerType: [sql.VarChar(20), ownerType],
+      ownerRef: [sql.VarChar(64), String(ownerRef)],
+      step: [sql.VarChar(30), step],
+    },
+  );
+  return res.recordset[0] || null;
+}
+
 export async function updateKycSessionStatus({ kycSessionId, status, resultSummary = null }) {
   await query(
     `UPDATE dbo.kyc_session

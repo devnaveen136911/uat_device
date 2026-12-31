@@ -48,7 +48,7 @@ import {
 const router = Router();
 
 const OTP_TTL_SEC = 300; // 5 minutes
-const OTP_SEND_LIMIT = 3; // per 10 minutes per mobile
+const OTP_SEND_LIMIT = env.relaxLimits ? 100 : 3; // per 10 minutes per mobile
 const OTP_SEND_WINDOW_MIN = 10;
 const OTP_MAX_ATTEMPTS = 5;
 const OTP_LOCK_MIN = 15;

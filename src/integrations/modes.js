@@ -1,0 +1,69 @@
+/**
+ * Real/fake switch for each KYC service, and the check for missing settings.
+ *
+ * VENDOR_MODE_PAN, _GST, _BANK, _BUSINESS, _DIGILOCKER, _AADHAAR, _FACE, _LIVENESS and _LOCATION are each 'fake' or 'real'.
+ * Empty means "use VENDOR_MODE". Services not listed here still follow VENDOR_MODE (OTP follows OTP_MODE).
+ */
+import { env } from '../config/env.js';
+
+const SERVICE_GROUP = {
+  'pan.verify': 'PAN',
+  'gst.verify': 'GST',
+  'bank.verify': 'BANK',
+  'business.verify': 'BUSINESS',
+  'digilocker.start': 'DIGILOCKER',
+  'digilocker.status': 'DIGILOCKER',
+  'aadhaar.otp': 'AADHAAR',
+  'aadhaar.verify': 'AADHAAR',
+  'face.match': 'FACE',
+  'liveness.check': 'LIVENESS',
+  'geo.reverse': 'LOCATION',
+};
+
+export const KYC_GROUPS = [...new Set(Object.values(SERVICE_GROUP))];
+
+/** Settings each real Gridlines service needs. Aadhaar OTP is absent: Gridlines does not offer it. */
+const GRIDLINES_REQUIRED = {
+  'pan.verify': ['GRIDLINES_API_KEY', 'GRIDLINES_PAN_PATH'],
+  'gst.verify': ['GRIDLINES_API_KEY', 'GRIDLINES_GST_PATH'],
+  // Its paths are checked per document in the adapter
+  'business.verify': ['GRIDLINES_API_KEY'],
+  'bank.verify': ['GRIDLINES_API_KEY', 'GRIDLINES_BANK_PATH'],
+  'digilocker.start': ['GRIDLINES_API_KEY', 'GRIDLINES_DIGILOCKER_PATH', 'GRIDLINES_DIGILOCKER_AADHAAR_PATH'],
+  'digilocker.status': ['GRIDLINES_API_KEY', 'GRIDLINES_DIGILOCKER_PATH', 'GRIDLINES_DIGILOCKER_AADHAAR_PATH'],
+  'face.match': ['GRIDLINES_API_KEY', 'GRIDLINES_FACE_PATH'],
+  'liveness.check': ['GRIDLINES_API_KEY', 'GRIDLINES_LIVENESS_PATH'],
+  'geo.reverse': ['GRIDLINES_API_KEY', 'GRIDLINES_LOCATION_PATH'],
+};
+
+export function isKycService(service) {
+  return Object.hasOwn(SERVICE_GROUP, service);
+}
+
+export function getServiceMode(service, cfg = env) {
+  const own = isKycService(service) ? cfg[`VENDOR_MODE_${SERVICE_GROUP[service]}`] : '';
+  return (own || cfg.VENDOR_MODE) === 'real' ? 'real' : 'fake';
+}
+
+/**
+ * What stops this vendor from doing this KYC service for real: setting names, or a short reason.
+ * An empty list means it is ready. Services outside this file always return an empty list.
+ */
+export function getMissingConfig(vendor, service, cfg = env) {
+  if (!isKycService(service)) return [];
+  if (vendor === 'gridlines' && GRIDLINES_REQUIRED[service]) {
+    return GRIDLINES_REQUIRED[service].filter((name) => !String(cfg[name] || '').trim());
+  }
+  if (vendor === 'digio' && (service.startsWith('digilocker.') || service === 'business.verify')) {
+    return ['DIGIO_BASE_URL', 'DIGIO_CLIENT_ID', 'DIGIO_CLIENT_SECRET'].filter((name) => !String(cfg[name] || '').trim());
+  }
+  // Digio's other replies are not mapped to our format yet, so using them could pass a check without a result.
+  return [`${vendor} is not ready for real ${service}`];
+}
+
+/** Modes for the health check, for example { pan: 'real', gst: 'fake' }. No setting names or values. */
+export function getKycModes(cfg = env) {
+  return Object.fromEntries(
+    Object.entries(SERVICE_GROUP).map(([service, group]) => [group.toLowerCase(), getServiceMode(service, cfg)]),
+  );
+}

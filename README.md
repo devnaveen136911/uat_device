@@ -15,6 +15,7 @@ Spec: `plan/API_CONTRACT.md` · Failover design: `plan/VENDOR_FAILOVER_DESIGN.md
 2. Copy `.env.example` to `.env` and fill in your local values (never commit `.env`):
    - `DB_NAME=DeviceFinance`
    - `VENDOR_MODE=fake` (default — no vendor keys needed for dev/test)
+   - `VENDOR_MODE_PAN`, `_GST`, `_BANK`, `_DIGILOCKER`, `_AADHAAR`, `_FACE`, `_LIVENESS`: switch one KYC service to `real` (see `plan/GRIDLINES_SETUP.md`)
    - `UPLOAD_DIR` pointing outside the git repository
 3. Run SQL migrations (creates `DeviceFinance` if missing and seeds 8 products + 3 schemes):
    ```powershell
@@ -34,6 +35,8 @@ Spec: `plan/API_CONTRACT.md` · Failover design: `plan/VENDOR_FAILOVER_DESIGN.md
 - `npm test` — run Vitest + Supertest suite
 - `npm run db:migrate` — apply `database/device-finance/*.sql` in order
 - `npm run db:seed-dev` — insert idempotent fake dev data (non-production only)
+- `npm run gridlines:check` — show KYC modes and missing Gridlines settings (no call); `-- pan|gst|bank <test value>` makes one sandbox call
+- `npm run digio:check` — show missing Digio settings (no call); `-- pan <PAN>` makes one sandbox call and prints only the names of the fields returned
 - `npm run vendor:route -- list | enable <vendor> <service> | disable <vendor> <service>` — toggle vendor routes in `dbo.vendor_route` without a release
 
 ## Implemented endpoints

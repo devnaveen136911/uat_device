@@ -10,6 +10,7 @@ import { logger } from '../config/logger.js';
 import { ADAPTERS } from './adapters/index.js';
 import { alertCircuitOpen } from './alerts.js';
 import { ERROR_CLASS, getErrorClass } from './errors.js';
+import { getMissingConfig, getServiceMode } from './modes.js';
 import {
   getRoutesForService,
   readVendorHealth,
@@ -20,6 +21,9 @@ import {
 const RESET_TIMEOUT_MS = 60_000; // half-open after 60 s
 const CONSECUTIVE_FAIL_THRESHOLD = 5;
 const RETRY_BACKOFF_MS = 100;
+
+// A bank check can send a small amount to the account and is slow. Wait longer and never repeat it by itself.
+const SINGLE_ATTEMPT_TIMEOUT_MS = { 'bank.verify': 20_000 };
 
 const breakers = new Map(); // key `${vendor}:${service}` -> { breaker, consecutiveFails, lastError, openedAtMs }
 
@@ -162,13 +166,17 @@ function serviceBusyResponse() {
  * @param {object} [meta]  { requestId, applicationId, idempotencyKey, preferChannel, previousChannel, fetchFn, envConfig }
  */
 export async function callVendor(service, payload, meta = {}) {
-  const routes = await deps.getRoutesForService(service);
+  // meta.vendor: a started session must be finished with the same vendor, or one vendor was chosen in the settings
+  const allRoutes = await deps.getRoutesForService(service);
+  const routes = meta.vendor ? allRoutes?.filter((r) => r.vendor === meta.vendor) : allRoutes;
   if (!routes || routes.length === 0) {
     logger.warn({ msg: 'No enabled vendor routes for service', service, requestId: meta.requestId });
     return serviceBusyResponse();
   }
 
+  const mode = getServiceMode(service, meta.envConfig);
   let attemptedAny = false;
+  let notConfigured = 0;
 
   for (const route of routes) {
     const vendor = route.vendor;
@@ -178,8 +186,25 @@ export async function callVendor(service, payload, meta = {}) {
       continue;
     }
 
-    const timeoutMs = Number(route.timeout_ms || 8000);
-    const maxRetries = Math.max(0, Number(route.max_retries ?? 1));
+    // Real mode without the needed settings: skip this vendor. Never fall back to a fake pass.
+    const missing = mode === 'real' ? getMissingConfig(vendor, service, meta.envConfig) : [];
+    if (missing.length > 0) {
+      notConfigured += 1;
+      logger.warn({ msg: 'Vendor not configured for real mode, skipping', service, vendor, missing, requestId: meta.requestId });
+      await deps.writeVendorCallLog({
+        requestId: meta.requestId,
+        applicationId: meta.applicationId,
+        service,
+        vendor,
+        durationMs: 0,
+        resultClass: ERROR_CLASS.CONFIG_MISSING,
+      });
+      continue;
+    }
+
+    const singleAttemptMs = SINGLE_ATTEMPT_TIMEOUT_MS[service];
+    const timeoutMs = Math.max(Number(route.timeout_ms || 8000), singleAttemptMs || 0);
+    const maxRetries = singleAttemptMs ? 0 : Math.max(0, Number(route.max_retries ?? 1));
     const entry = getOrCreateBreaker(service, vendor, timeoutMs);
 
     // Sync cross-server OPEN state from vendor_health
@@ -219,6 +244,7 @@ export async function callVendor(service, payload, meta = {}) {
 
         return {
           ok: true,
+          mode,
           vendor: result.vendor || vendor,
           vendorRef: result.vendorRef || null,
           data: result.data,
@@ -272,6 +298,10 @@ export async function callVendor(service, payload, meta = {}) {
         // TECHNICAL error
         entry.consecutiveFails += 1;
         entry.lastError = err?.message || 'technical error';
+        // Our own text: says which part of the reply was missing, with field names but never values
+        if (err?.code === 'VENDOR_BAD_RESPONSE') {
+          logger.warn({ msg: 'Vendor reply not understood', service, vendor, detail: err.message, requestId: meta.requestId });
+        }
 
         if (!entry.breaker.opened && entry.consecutiveFails >= deps.consecutiveFailThreshold) {
           entry.breaker.open();
@@ -290,6 +320,10 @@ export async function callVendor(service, payload, meta = {}) {
     }
   }
 
+  if (!attemptedAny && notConfigured > 0) {
+    // The app shows the normal "service is busy" screen; the reason is for our own logs and tests.
+    return { ...serviceBusyResponse(), reason: 'CONFIG_MISSING' };
+  }
   if (!attemptedAny) {
     logger.warn({ msg: 'All vendor circuits open for service', service, requestId: meta.requestId });
   }

@@ -36,6 +36,7 @@ import {
 } from '../repositories/phase13Repo.js';
 import { getFileForRetailer, getProductById, listSchemes } from '../repositories/workspaceRepo.js';
 import { generateLoanPdfBuffer } from '../services/pdfDocs.js';
+import { checkSelfie, isAllowedRedirect, saveKycPhoto } from '../services/kycService.js';
 import { savePhotoBuffer } from '../services/photoStore.js';
 import { makeUuid, sha256 } from '../utils/crypto.js';
 import { asyncHandler, sendFail, sendOk } from '../utils/envelope.js';
@@ -44,9 +45,11 @@ import {
   emiFor,
   encryptAtRest,
   fuzzyNameScore,
+  isAdult,
   isValidAadhaar,
   isValidImei,
   isValidPan,
+  parseDob,
 } from '../utils/validation.js';
 
 const router = Router();
@@ -334,9 +337,14 @@ router.post(
       return sendFail(res, 422, 'PAN_INVALID', 'Enter a valid 10-character PAN.', req);
     }
 
+    const name = String(req.body?.name || row.customer_name || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+    const dob = parseDob(req.body?.dob);
+    if (dob && !isAdult(dob)) {
+      return sendFail(res, 422, 'VALIDATION_ERROR', 'The customer must be 18 or older.', req);
+    }
     const result = await callVendor(
       'pan.verify',
-      { pan, name: row.customer_name },
+      { pan, name, ...(dob ? { dob } : {}) },
       { requestId: req.id, applicationId: row.file_no, idempotencyKey: req.get('Idempotency-Key') },
     );
     if (!result.ok) {
@@ -351,6 +359,7 @@ router.post(
         pan: [sql.Char(10), pan],
         pan_name: [sql.NVarChar(120), panName],
         pan_verified: [sql.Bit, 1],
+        ...(result.data?.dob ? { dob: [sql.VarChar(20), result.data.dob] } : {}),
       },
     });
     await appendLoanEvent({
@@ -543,6 +552,9 @@ router.post(
     if (!row.pan_verified) {
       return sendFail(res, 409, 'STEP_NOT_ALLOWED', 'Verify customer PAN first.', req);
     }
+    if (!isAllowedRedirect(req.body?.redirectUrl, { host: req.get('host') })) {
+      return sendFail(res, 400, 'VALIDATION_ERROR', 'The return page is not allowed.', req);
+    }
     const result = await callVendor(
       'digilocker.start',
       { redirectUrl: req.body?.redirectUrl },
@@ -568,18 +580,75 @@ router.post(
 /** GET /api/v1/loans/:fileNo/kyc/digilocker/:kycSessionId */
 router.get(
   '/:fileNo/kyc/digilocker/:kycSessionId',
+  kycRateLimit,
   asyncHandler(async (req, res) => {
     const row = await loadOwnedFile(req, res);
     if (!row) return;
+    const kycSessionId = String(req.params.kycSessionId || '');
+    const sess = await getKycSession(kycSessionId);
+    if (!sess || sess.owner_type !== 'LOAN' || sess.step !== 'DIGILOCKER' || String(sess.owner_ref) !== row.file_no) {
+      return sendFail(res, 404, 'NOT_FOUND', 'KYC session not found.', req);
+    }
+    // The Aadhaar data can be read only once, so a finished session answers from what we saved
+    const summary = safeJsonParse(sess.result_summary_json, {}) || {};
+    if (sess.status === 'DONE' && summary.verified && row.aadhaar_verified) {
+      return sendOk(res, { status: 'DONE', name: summary.name || null, dob: row.dob || null, address: row.address || null });
+    }
+    if (sess.status === 'FAILED') {
+      return sendFail(res, 422, 'KYC_NAME_MISMATCH', 'Aadhaar name does not match PAN name. Please start again.', req);
+    }
+
     const result = await callVendor(
       'digilocker.status',
-      { kycSessionId: req.params.kycSessionId },
-      { requestId: req.id, applicationId: row.file_no },
+      { kycSessionId },
+      { requestId: req.id, applicationId: row.file_no, vendor: sess.vendor || undefined },
     );
     if (!result.ok) {
       return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
     }
-    return sendOk(res, result.data);
+    const kyc = result.data || {};
+    if (kyc.status !== 'DONE') return sendOk(res, { status: 'PENDING' });
+    if (!kyc.name) {
+      return sendFail(res, 503, 'SERVICE_BUSY', 'KYC could not be completed. Please try again.', req);
+    }
+    if (row.pan_name && fuzzyNameScore(kyc.name, row.pan_name) < 60) {
+      await updateKycSessionStatus({ kycSessionId, status: 'FAILED', resultSummary: { verified: false, nameMismatch: true } });
+      return sendFail(res, 422, 'KYC_NAME_MISMATCH', 'Aadhaar name does not match PAN name.', req);
+    }
+
+    const kycPhotoId = await saveKycPhoto({
+      photoBase64: kyc.photoBase64,
+      ownerType: 'LOAN',
+      ownerRef: row.file_no,
+      retailerId: req.retailer.retailerId,
+      requestId: req.id,
+    });
+    const address = kyc.address || kyc.addressMasked || null;
+    await updateLoanFileFields({
+      fileNo: row.file_no,
+      retailerId: req.retailer.retailerId,
+      fields: {
+        ...(kyc.last4 ? { aadhaar_last4: [sql.Char(4), kyc.last4] } : {}),
+        aadhaar_verified: [sql.Bit, 1],
+        dob: [sql.VarChar(20), kyc.dob || null],
+        address: [sql.NVarChar(400), address ? address.slice(0, 400) : null],
+        current_step: [sql.Int, Math.max(Number(row.current_step), 2)],
+        status_label: [sql.NVarChar(60), 'Selfie & profile'],
+        next_action: [sql.NVarChar(120), 'Capture live selfie'],
+      },
+    });
+    await updateKycSessionStatus({
+      kycSessionId,
+      status: 'DONE',
+      resultSummary: { verified: true, name: kyc.name, ...(kycPhotoId ? { kycPhotoId } : {}) },
+    });
+    await appendLoanEvent({
+      fileNo: row.file_no,
+      eventType: 'DIGILOCKER_VERIFIED',
+      actorId: req.retailer.retailerCode,
+      requestId: req.id,
+    });
+    return sendOk(res, { status: 'DONE', name: kyc.name, dob: kyc.dob || null, address });
   }),
 );
 
@@ -617,18 +686,17 @@ router.post(
       accuracy: req.body?.accuracy,
     });
 
-    const match = await callVendor(
-      'face.match',
-      { imageBase64: req.file.buffer.toString('base64') },
-      { requestId: req.id, applicationId: row.file_no },
-    );
-    if (!match.ok) {
-      return sendFail(res, match.status || 503, match.code || 'SERVICE_BUSY', match.message, req);
+    const check = await checkSelfie({
+      selfieBuffer: req.file.buffer,
+      ownerType: 'LOAN',
+      ownerRef: row.file_no,
+      meta: { requestId: req.id, applicationId: row.file_no },
+    });
+    if (!check.ok) {
+      return sendFail(res, check.status || 503, check.code || 'SERVICE_BUSY', check.message, req);
     }
 
-    const faceScore = Number(match.data?.faceScore ?? 0);
-    const matched = Boolean(match.data?.matched);
-    const livenessPassed = Boolean(match.data?.livenessPassed ?? matched);
+    const { faceScore, matched, livenessPassed } = check;
     if (!livenessPassed) {
       return sendFail(res, 422, 'LIVENESS_FAILED', 'Live face check failed. Please retake.', req);
     }
