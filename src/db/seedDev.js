@@ -236,7 +236,7 @@ async function run() {
     { fileNo: 'NDP-4803', customerName: 'Deepak Joshi', mobile: '9800009150', pan: 'ABCDE9150J', aadhaarLast4: '6642', productId: 'prod-4', productName: 'Realme Narzo 70x 5G', price: 13499, schemeId: 'sch-9', downPayment: 2700, loanAmount: 10799, currentStep: 3, status: 'pending', statusLabel: 'Credit check', nextAction: 'Resume credit check' },
     { fileNo: 'NDP-4799', customerName: 'Meena Chauhan', mobile: '9800004501', pan: 'ABCDE4501C', aadhaarLast4: '1498', productId: 'prod-7', productName: 'Motorola G64 5G', price: 14999, schemeId: 'sch-9', downPayment: 3000, loanAmount: 11999, imei1: '860000000000090', imei2: '860000000000108', creditScore: 721, approvedLimit: 35000, utr: 'DEMO202612220084', currentStep: 15, status: 'approved', statusLabel: 'Paid', nextAction: 'View payout details' },
     { fileNo: 'NDP-4795', customerName: 'Imran Shaikh', mobile: '9800002276', pan: 'ABCDE2276S', aadhaarLast4: '4420', productId: 'prod-2', productName: 'Vivo Y28 5G', price: 15499, schemeId: 'sch-9', downPayment: 3100, loanAmount: 12399, creditScore: 712, approvedLimit: 35000, cancelReason: 'Customer cancelled before e-Sign.', currentStep: 7, status: 'cancelled', statusLabel: 'Cancelled', nextAction: 'Customer changed mind' },
-    { fileNo: 'NDP-4790', customerName: 'Rakesh Yadav', mobile: '9800008841', pan: 'ABCDE8841Y', aadhaarLast4: '3390', productId: 'prod-3', productName: 'Redmi 13C 5G', price: 11999, schemeId: 'sch-6', downPayment: 0, loanAmount: 0, creditScore: 612, approvedLimit: 0, rejectReason: 'Credit score below the Namra policy (demo).', currentStep: 4, status: 'rejected', statusLabel: 'Credit rejected', nextAction: 'Not eligible now' },
+    { fileNo: 'NDP-4790', customerName: 'Rakesh Yadav', mobile: '9800008841', pan: 'ABCDE8841Y', aadhaarLast4: '3390', productId: 'prod-3', productName: 'Redmi 13C 5G', price: 11999, schemeId: 'sch-6', downPayment: 0, loanAmount: 0, creditScore: 612, approvedLimit: 0, rejectReason: 'Credit score below the Arman policy (demo).', currentStep: 4, status: 'rejected', statusLabel: 'Credit rejected', nextAction: 'Not eligible now' },
   ];
   for (const f of filesA) await ensureFile(retailerA, f);
 
@@ -266,7 +266,7 @@ async function run() {
     { title: 'Lock pending for NDP-4819', body: 'Connect Vivo Y28 5G to Wi-Fi to finish enrolment.', link: '/files/NDP-4819', read: false },
     { title: 'Payout credited: NDP-4808', body: 'Rs 15,999 credited via NEFT (DEMO202612250019).', link: '/files/NDP-4808', read: true },
     { title: 'New phone prices updated', body: 'Check the updated 5G models in Products.', link: '/products', read: true },
-    { title: 'Welcome to Namra Device Partner', body: 'Start your first customer loan in 15 simple steps.', link: null, read: true },
+    { title: 'Welcome to Arman Device Partner', body: 'Start your first customer loan in 15 simple steps.', link: null, read: true },
   ]);
 
   await ensureNotifications(retailerB, [

@@ -41,7 +41,7 @@ export async function callRocketpay(service, payload, ctx = {}) {
         data: {
           stage: 'ENROLLED',
           enrolledAt: new Date().toISOString(),
-          policy: 'Namra Standard EMI Lock',
+          policy: 'Arman Standard EMI Lock',
         },
       };
     }

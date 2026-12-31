@@ -140,7 +140,7 @@ export async function updateMandateStatusRow({ mandateId, fileNo, status, umrn =
   });
 }
 
-export async function upsertLockDeviceRow({ fileNo, deviceId, imei1, vendor = 'rocketpay', stage = 'REGISTERED', policyName = 'Namra Standard EMI Lock' }) {
+export async function upsertLockDeviceRow({ fileNo, deviceId, imei1, vendor = 'rocketpay', stage = 'REGISTERED', policyName = 'Arman Standard EMI Lock' }) {
   await query(
     `MERGE dbo.lock_device AS target
      USING (SELECT @fileNo AS file_no) AS src

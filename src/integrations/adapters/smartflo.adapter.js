@@ -69,7 +69,7 @@ function formatE164India(mobileDigits) {
 
 /** DLT-approved OTP message text (only the OTP is a variable). */
 function buildSmsOtpText(otp) {
-  return `Your Namra Device Partner OTP is ${otp}. Do not share it with anyone.`;
+  return `Your Arman Device Partner OTP is ${otp}. Do not share it with anyone.`;
 }
 
 async function sendSms({ mobile, otp, callbackData, timeoutMs, cfg, fetchFn }) {

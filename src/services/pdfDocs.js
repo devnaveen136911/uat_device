@@ -21,9 +21,9 @@ export function generateLoanPdfBuffer({ type, file }) {
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
 
-    doc.fontSize(18).font('Helvetica-Bold').text('Namra Finance Limited', { align: 'center' });
+    doc.fontSize(18).font('Helvetica-Bold').text('Arman Financial Services Limited', { align: 'center' });
     doc.moveDown(0.3);
-    doc.fontSize(13).font('Helvetica').text(`Namra Device Partner — ${title}`, { align: 'center' });
+    doc.fontSize(13).font('Helvetica').text(`Arman Device Partner — ${title}`, { align: 'center' });
     doc.moveDown(1);
 
     doc.fontSize(10).font('Helvetica');
@@ -56,7 +56,7 @@ export function generateLoanPdfBuffer({ type, file }) {
       .fontSize(9)
       .fillColor('#555555')
       .text(
-        'Generated automatically by Namra Device Partner backend. This document is for demonstration/loan review purposes.',
+        'Generated automatically by Arman Device Partner backend. This document is for demonstration/loan review purposes.',
       );
     doc.end();
   });
