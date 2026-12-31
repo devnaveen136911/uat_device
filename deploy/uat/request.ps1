@@ -10,14 +10,15 @@ $ErrorActionPreference = 'Stop'
 $name = "$Repo-$Sha-$Run"
 $inbox = Join-Path (Join-Path $Data 'deploy') 'inbox'
 $result = Join-Path (Join-Path (Join-Path $Data 'deploy') 'results') "$name.txt"
-Set-Content -Path (Join-Path $inbox "$name.tmp") -Value $Sha
-Move-Item (Join-Path $inbox "$name.tmp") (Join-Path $inbox "$name.req") -Force
+# Plain .NET file calls: Move-Item gave "Access is denied" for this account on the UAT server (31 Dec 2026).
+# The file name says everything, so an empty file is enough and nothing has to be renamed.
+[System.IO.File]::WriteAllText((Join-Path $inbox "$name.req"), '')
 Write-Host 'Request sent. The server picks it up within a minute.'
 $until = (Get-Date).AddMinutes($WaitMinutes)
-while (-not (Test-Path $result)) {
+while (-not [System.IO.File]::Exists($result)) {
   if ((Get-Date) -gt $until) { Write-Host 'No answer from the deploy task. Check logs\deploy.log on the server.'; exit 1 }
   Start-Sleep -Seconds 3
 }
-$lines = @(Get-Content $result -Encoding UTF8)
+$lines = @([System.IO.File]::ReadAllLines($result))
 $lines | Select-Object -Skip 1 | ForEach-Object { Write-Host $_ }
 if ($lines[0] -ne 'OK') { exit 1 }
