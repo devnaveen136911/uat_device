@@ -26,6 +26,7 @@ import {
   updateKycSessionStatus,
 } from '../repositories/onboardingRepo.js';
 import { checkSelfie, isAllowedRedirect, saveKycPhoto } from '../services/kycService.js';
+import { dealerAgreementPdf, saveSignedAgreement, SIGN_BOX } from '../services/dealerAgreement.js';
 import { savePhotoBuffer } from '../services/photoStore.js';
 import { setRefreshCookie } from '../utils/cookies.js';
 import { makeOpaqueToken, makeUuid, sha256 } from '../utils/crypto.js';
@@ -823,7 +824,7 @@ onboardingRouter.post(
     const result = await callVendor(
       'bank.verify',
       { accountNo, ifsc, holder },
-      { requestId: req.id, applicationId: `draft_${row.draft_id}`, idempotencyKey: req.get('Idempotency-Key') },
+      { requestId: req.id, applicationId: `draft_${row.draft_id}`, idempotencyKey: req.get('Idempotency-Key'), vendor: env.BANK_VENDOR || 'gridlines' },
     );
     if (!result.ok) {
       return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
@@ -986,6 +987,106 @@ onboardingRouter.post(
   }),
 );
 
+const realAgreement = () => getServiceMode('agreement.start') === 'real';
+
+/** Sends our PDF to Digio. The owner signs on Digio's page in the same window and comes back to redirectUrl. */
+async function startRealAgreement({ req, res, row, data }) {
+  const redirectUrl = req.body?.redirectUrl;
+  if (!redirectUrl || !isAllowedRedirect(redirectUrl, { host: req.get('host') })) {
+    return sendFail(res, 400, 'VALIDATION_ERROR', 'The return page is not allowed.', req);
+  }
+  if (!data.owner?.name) return sendFail(res, 409, 'STEP_NOT_ALLOWED', 'Complete the owner KYC first.', req);
+  const pdf = await dealerAgreementPdf({ data });
+  const result = await callVendor(
+    'agreement.start',
+    {
+      identifier: data.emailVerified ? data.email : null,
+      name: data.owner.name.replace(/[<>";=%!\\*+?]/g, ' ').trim().slice(0, 100),
+      fileName: `Dealer-Agreement-${data.retailerCode}.pdf`,
+      pdfBase64: pdf.toString('base64'),
+      signPage: '1',
+      signBox: SIGN_BOX,
+      redirectUrl,
+    },
+    { requestId: req.id, applicationId: `draft_${row.draft_id}` },
+  );
+  if (!result.ok) return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
+
+  const esignSessionId = `es_${makeUuid()}`;
+  await createEsignSession({
+    esignSessionId, ownerType: 'ONBOARDING', ownerRef: row.draft_id, vendor: result.vendor, vendorRef: result.vendorRef, status: 'PENDING',
+  });
+  return sendOk(res, { esignSessionId, status: 'PENDING', signUrl: result.data.signUrl });
+}
+
+/** Marks the agreement signed and logs the retailer in. */
+async function finishAgreement({ req, res, row, data, esignSessionId, refId }) {
+  const { retailer, auth } = await markAgreementSigned({ esignSessionId, refId, retailerCode: data.retailerCode });
+  const signedAt = new Date().toISOString();
+  const next = { ...data, agreementSigned: true, signedAt };
+  await updateDraft({ draftId: row.draft_id, step: next.step, hasGst: next.hasGst, data: next });
+
+  const accessToken = signAccessToken({
+    retailerId: retailer.retailer_id,
+    retailerCode: retailer.retailer_code,
+    loginId: auth.login_id,
+    method: 'onboarding',
+    loggedInAt: signedAt,
+    tv: auth.token_version ?? 0,
+  });
+  const rawRefresh = makeOpaqueToken(32);
+  await createRefreshToken({
+    retailerId: retailer.retailer_id,
+    deviceId: auth.device_id,
+    tokenHash: sha256(rawRefresh),
+    expiresDays: env.JWT_REFRESH_EXPIRES_DAYS,
+  });
+  setRefreshCookie(res, rawRefresh);
+
+  return sendOk(res, {
+    status: 'SIGNED',
+    signedAt,
+    accessToken,
+    session: {
+      authenticated: true,
+      method: 'onboarding',
+      loginId: auth.login_id,
+      loggedInAt: signedAt,
+      retailerCode: retailer.retailer_code,
+    },
+    retailer: mapRetailer(retailer),
+  });
+}
+
+/** GET /api/v1/onboarding/agreement/esign/:esignSessionId (real e-Sign only) */
+onboardingRouter.get(
+  '/agreement/esign/:esignSessionId',
+  kycStatusLimit,
+  asyncHandler(async (req, res) => {
+    const { row, data } = await loadDraft(req);
+    const sess = await getEsignSession(String(req.params.esignSessionId || ''));
+    if (!sess || sess.owner_type !== 'ONBOARDING' || String(sess.owner_ref) !== String(row.draft_id) || !sess.vendor_ref || sess.status === 'OTP_SENT') {
+      return sendFail(res, 404, 'NOT_FOUND', 'e-Sign session not found.', req);
+    }
+    const meta = { requestId: req.id, applicationId: `draft_${row.draft_id}`, vendor: sess.vendor || undefined };
+    // A finished session answers again, in case the first answer never reached the phone
+    if (sess.status !== 'SIGNED') {
+      const state = await callVendor('agreement.status', { documentId: sess.vendor_ref }, meta);
+      if (!state.ok) return sendFail(res, state.status || 503, state.code || 'SERVICE_BUSY', state.message, req);
+      // A switch back to fake in between must never count as a signature
+      if (!realAgreement() || state.data?.status !== 'SIGNED') {
+        return sendOk(res, { status: state.data?.status === 'FAILED' ? 'FAILED' : 'PENDING' });
+      }
+      const signed = await callVendor('agreement.download', { documentId: sess.vendor_ref }, meta);
+      if (!signed.ok || !signed.data?.pdf) {
+        return sendFail(res, 503, 'SERVICE_BUSY', 'You have signed the agreement, but the signed copy has not arrived yet. Please try again in a minute.', req);
+      }
+      await saveSignedAgreement({ esignSessionId: sess.esign_session_id, pdf: signed.data.pdf });
+    }
+    return finishAgreement({ req, res, row, data, esignSessionId: sess.esign_session_id, refId: sess.vendor_ref });
+  }),
+);
+
 /** POST /api/v1/onboarding/agreement/esign */
 onboardingRouter.post(
   '/agreement/esign',
@@ -995,6 +1096,8 @@ onboardingRouter.post(
     if (!data.retailerCode) {
       return sendFail(res, 409, 'STEP_NOT_ALLOWED', 'Activate your account and set MPIN first.', req);
     }
+    if (realAgreement()) return startRealAgreement({ req, res, row, data });
+
     const result = await callVendor(
       'esign.start',
       { retailerCode: data.retailerCode, documentType: 'DEALER_AGREEMENT' },
@@ -1030,7 +1133,8 @@ onboardingRouter.post(
 
     const { row, data } = await loadDraft(req);
     const sess = await getEsignSession(esignSessionId);
-    if (!sess || sess.owner_type !== 'ONBOARDING' || String(sess.owner_ref) !== String(row.draft_id)) {
+    // The typed OTP belongs to practice mode only. A session opened at Digio is finished by asking Digio.
+    if (!sess || sess.owner_type !== 'ONBOARDING' || String(sess.owner_ref) !== String(row.draft_id) || sess.status === 'PENDING' || realAgreement()) {
       return sendFail(res, 404, 'NOT_FOUND', 'e-Sign session not found.', req);
     }
 
@@ -1043,44 +1147,7 @@ onboardingRouter.post(
       return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
     }
 
-    const { retailer, auth } = await markAgreementSigned({
-      esignSessionId,
-      refId: result.data?.refId,
-      retailerCode: data.retailerCode,
-    });
-    const signedAt = new Date().toISOString();
-    const next = { ...data, agreementSigned: true, signedAt };
-    await updateDraft({ draftId: row.draft_id, step: next.step, hasGst: next.hasGst, data: next });
-
-    const accessToken = signAccessToken({
-      retailerId: retailer.retailer_id,
-      retailerCode: retailer.retailer_code,
-      loginId: auth.login_id,
-      method: 'onboarding',
-      loggedInAt: signedAt,
-      tv: auth.token_version ?? 0,
-    });
-    const rawRefresh = makeOpaqueToken(32);
-    await createRefreshToken({
-      retailerId: retailer.retailer_id,
-      deviceId: auth.device_id,
-      tokenHash: sha256(rawRefresh),
-      expiresDays: env.JWT_REFRESH_EXPIRES_DAYS,
-    });
-    setRefreshCookie(res, rawRefresh);
-
-    return sendOk(res, {
-      signedAt,
-      accessToken,
-      session: {
-        authenticated: true,
-        method: 'onboarding',
-        loginId: auth.login_id,
-        loggedInAt: signedAt,
-        retailerCode: retailer.retailer_code,
-      },
-      retailer: mapRetailer(retailer),
-    });
+    return finishAgreement({ req, res, row, data, esignSessionId, refId: result.data?.refId });
   }),
 );
 

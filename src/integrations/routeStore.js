@@ -22,6 +22,7 @@ export const DEFAULT_ROUTES = [
   { service: 'business.verify', vendor: 'digio', priority: 1, enabled: true, timeout_ms: 15000, max_retries: 0 },
   { service: 'business.verify', vendor: 'gridlines', priority: 2, enabled: true, timeout_ms: 15000, max_retries: 0 },
   { service: 'bank.verify', vendor: 'gridlines', priority: 1, enabled: true, timeout_ms: 8000, max_retries: 1 },
+  { service: 'bank.verify', vendor: 'digio', priority: 2, enabled: true, timeout_ms: 20000, max_retries: 0 },
   { service: 'geo.reverse', vendor: 'gridlines', priority: 1, enabled: true, timeout_ms: 5000, max_retries: 0 },
   { service: 'face.match', vendor: 'gridlines', priority: 1, enabled: true, timeout_ms: 10000, max_retries: 1 },
   { service: 'liveness.check', vendor: 'gridlines', priority: 1, enabled: true, timeout_ms: 10000, max_retries: 1 },
@@ -30,6 +31,9 @@ export const DEFAULT_ROUTES = [
   { service: 'esign.start', vendor: 'digio', priority: 1, enabled: true, timeout_ms: 8000, max_retries: 1 },
   { service: 'esign.verify', vendor: 'digio', priority: 1, enabled: true, timeout_ms: 8000, max_retries: 1 },
   { service: 'esign.status', vendor: 'digio', priority: 1, enabled: true, timeout_ms: 8000, max_retries: 1 },
+  { service: 'agreement.start', vendor: 'digio', priority: 1, enabled: true, timeout_ms: 20000, max_retries: 0 },
+  { service: 'agreement.status', vendor: 'digio', priority: 1, enabled: true, timeout_ms: 8000, max_retries: 1 },
+  { service: 'agreement.download', vendor: 'digio', priority: 1, enabled: true, timeout_ms: 20000, max_retries: 1 },
   { service: 'mandate.initiate', vendor: 'digio', priority: 1, enabled: true, timeout_ms: 8000, max_retries: 1 },
   { service: 'mandate.status', vendor: 'digio', priority: 1, enabled: true, timeout_ms: 8000, max_retries: 1 },
   { service: 'lock.register', vendor: 'rocketpay', priority: 1, enabled: true, timeout_ms: 8000, max_retries: 1 },
@@ -44,6 +48,12 @@ export function clearRouteCache() {
 
 function hasDb() {
   return !env.isTest && Boolean(env.DB_USER && env.DB_PASSWORD);
+}
+
+/** A service or vendor missing from the table (new code, migration not run yet) uses its default route. A disabled row stays disabled. */
+export function withDefaultRoutes(rows) {
+  const known = new Set(rows.map((r) => `${r.service}:${r.vendor}`));
+  return [...rows, ...DEFAULT_ROUTES.filter((r) => !known.has(`${r.service}:${r.vendor}`))];
 }
 
 /** Loads enabled vendor routes for a service, cached for VENDOR_ROUTE_CACHE_MS (default 30 s). */
@@ -70,9 +80,7 @@ export async function getRoutesForService(service) {
     }
   }
 
-  // A service missing from the table (new code, migration not run yet) uses the default routes.
-  const known = routeCache.rows.some((r) => r.service === service);
-  return (known ? routeCache.rows : DEFAULT_ROUTES)
+  return withDefaultRoutes(routeCache.rows)
     .filter((r) => r.service === service && Boolean(r.enabled))
     .sort((a, b) => Number(a.priority) - Number(b.priority));
 }

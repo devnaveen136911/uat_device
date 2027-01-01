@@ -1,7 +1,7 @@
 /**
  * Real/fake switch for each KYC service, and the check for missing settings.
  *
- * VENDOR_MODE_PAN, _GST, _BANK, _BUSINESS, _DIGILOCKER, _AADHAAR, _FACE, _LIVENESS and _LOCATION are each 'fake' or 'real'.
+ * VENDOR_MODE_PAN, _GST, _BANK, _BUSINESS, _DIGILOCKER, _AADHAAR, _FACE, _LIVENESS, _LOCATION and _AGREEMENT are each 'fake' or 'real'.
  * Empty means "use VENDOR_MODE". Services not listed here still follow VENDOR_MODE (OTP follows OTP_MODE).
  */
 import { env } from '../config/env.js';
@@ -18,6 +18,10 @@ const SERVICE_GROUP = {
   'face.match': 'FACE',
   'liveness.check': 'LIVENESS',
   'geo.reverse': 'LOCATION',
+  // The shop's own agreement. The loan documents still use esign.*, which follow VENDOR_MODE
+  'agreement.start': 'AGREEMENT',
+  'agreement.status': 'AGREEMENT',
+  'agreement.download': 'AGREEMENT',
 };
 
 export const KYC_GROUPS = [...new Set(Object.values(SERVICE_GROUP))];
@@ -54,7 +58,7 @@ export function getMissingConfig(vendor, service, cfg = env) {
   if (vendor === 'gridlines' && GRIDLINES_REQUIRED[service]) {
     return GRIDLINES_REQUIRED[service].filter((name) => !String(cfg[name] || '').trim());
   }
-  if (vendor === 'digio' && (service.startsWith('digilocker.') || service === 'business.verify')) {
+  if (vendor === 'digio' && (service.startsWith('digilocker.') || service.startsWith('agreement.') || service === 'business.verify' || service === 'bank.verify')) {
     return ['DIGIO_BASE_URL', 'DIGIO_CLIENT_ID', 'DIGIO_CLIENT_SECRET'].filter((name) => !String(cfg[name] || '').trim());
   }
   // Digio's other replies are not mapped to our format yet, so using them could pass a check without a result.

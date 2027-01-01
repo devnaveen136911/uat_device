@@ -60,8 +60,11 @@ const schema = z.object({
   VENDOR_MODE_FACE: serviceMode,
   VENDOR_MODE_LIVENESS: serviceMode,
   VENDOR_MODE_LOCATION: serviceMode,
+  VENDOR_MODE_AGREEMENT: serviceMode,
   // Which vendor opens DigiLocker; empty = the normal order
   DIGILOCKER_VENDOR: z.enum(['', 'gridlines', 'digio']).optional().default(''),
+  // Which vendor checks the bank account; empty = gridlines. Never both: each check can send money
+  BANK_VENDOR: z.enum(['', 'gridlines', 'digio']).optional().default(''),
 
   // OTP (Smartflo SMS primary, WhatsApp backup)
   OTP_MODE: z.enum(['', 'fake', 'real']).optional().default(''),
@@ -99,6 +102,10 @@ const schema = z.object({
   DIGIO_BASE_URL: z.string().optional().default(''),
   DIGIO_CLIENT_ID: z.string().optional().default(''),
   DIGIO_CLIENT_SECRET: z.string().optional().default(''),
+  DIGIO_BANK_MODE: z.enum(['', 'PENNY_DROP', 'PENNY_LESS', 'AUTO']).optional().default(''),
+  // DigiCollect: one config for bank mandates, one for UPI AutoPay
+  DIGIO_NACH_CONFIG_ID: z.string().optional().default(''),
+  DIGIO_UPI_CONFIG_ID: z.string().optional().default(''),
   DIGIO_KYC_TEMPLATE: z.string().optional().default('DIGILOCKER_AADHAAR_PAN'),
 
   // CERSAI CKYCRR 2.0

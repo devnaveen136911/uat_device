@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { callDigio } from '../src/integrations/adapters/digio.adapter.js';
 import { callGridlines } from '../src/integrations/adapters/gridlines.adapter.js';
 import { getMissingConfig } from '../src/integrations/modes.js';
+import { withDefaultRoutes } from '../src/integrations/routeStore.js';
 
 const cfg = { VENDOR_MODE: 'fake', VENDOR_MODE_DIGILOCKER: 'real', DIGIO_BASE_URL: 'https://ext.digio.in:444', DIGIO_CLIENT_ID: 'id', DIGIO_CLIENT_SECRET: 'sec' };
 const calls = [];
@@ -90,5 +91,74 @@ describe('Address of a location', () => {
     });
     expect((await ask({ code: '1103', formatted_address: 'CG Road, Ahmedabad' })).data.address).toBe('CG Road, Ahmedabad');
     expect((await ask({ code: '1004' })).data.address).toBeNull();
+  });
+});
+
+describe('Digio bank account', () => {
+  const c = { ...cfg, VENDOR_MODE_BANK: 'real' };
+  const ask = { accountNo: '123456789012', ifsc: 'SBIN0001234', holder: 'Test Owner' };
+  const http = (status, body) => callDigio('bank.verify', ask, { envConfig: c, fetchFn: async () => new Response(JSON.stringify(body), { status }) });
+
+  it('asks once for a penny drop and returns the name at the bank', async () => {
+    const r = await run('bank.verify', ask, { id: 'BAV1', verified: true, beneficiary_name_with_bank: 'TEST OWNER ' }, c);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('https://ext.digio.in:444/v4/client/verify/bank_account');
+    expect(JSON.parse(calls[0].init.body)).toEqual({ beneficiary_account_no: '123456789012', beneficiary_ifsc: 'SBIN0001234', validation_mode: 'PENNY_DROP', unique_request_id: expect.any(String) });
+    expect(r).toMatchObject({ vendorRef: 'BAV1', data: { accountLast4: '9012', nameAtBank: 'TEST OWNER' } });
+    expect(JSON.stringify(r)).not.toContain('123456789012');
+  });
+  it('never passes without a clear yes and a name', async () => {
+    const reply200 = (body) => run('bank.verify', ask, body, c);
+    await expect(reply200({ verified: false, error_code: 'M1' })).rejects.toMatchObject({ code: 'ACCOUNT_NOT_FOUND', errorClass: 'BUSINESS' });
+    await expect(reply200({ verified: false, error_code: 'm5' })).rejects.toMatchObject({ code: 'ACCOUNT_NOT_FOUND' });
+    await expect(reply200({ verified: false, error_code: '91' })).rejects.toMatchObject({ code: 'BANK_NOT_CONFIRMED', errorClass: 'BUSINESS' });
+    await expect(reply200({ verified: true })).rejects.toMatchObject({ code: 'BANK_NAME_MISSING' });
+    for (const odd of [{}, null, { verified: 'true', beneficiary_name_with_bank: 'X' }]) await expect(reply200(odd)).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
+  });
+  it('tells a wrong account from a service that is not switched on', async () => {
+    await expect(http(400, { code: 'BAD_REQUEST', message: 'Invalid beneficiary_ifsc' })).rejects.toMatchObject({ code: 'ACCOUNT_NOT_FOUND' });
+    await expect(http(400, { code: 'SERVICE_NOT_ENABLED', message: 'Not enabled' })).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE', message: expect.stringContaining('SERVICE_NOT_ENABLED') });
+    await expect(http(500, {})).rejects.toMatchObject({ errorClass: 'TECHNICAL' });
+  });
+  it('makes no call when settings are missing, and has a route even if the database does not list it', async () => {
+    await expect(run('bank.verify', ask, {}, { ...c, DIGIO_CLIENT_ID: '' })).rejects.toMatchObject({ code: 'VENDOR_NOT_CONFIGURED' });
+    expect(calls).toHaveLength(0);
+    const rows = [{ service: 'bank.verify', vendor: 'gridlines', enabled: true }, { service: 'otp', vendor: 'smartflo', enabled: false }];
+    const all = withDefaultRoutes(rows);
+    expect(all.filter((r) => r.service === 'bank.verify').map((r) => r.vendor)).toEqual(['gridlines', 'digio']);
+    expect(all.filter((r) => r.service === 'otp')).toEqual([rows[1]]);
+  });
+});
+
+describe('Digio agreement e-Sign', () => {
+  const c = { ...cfg, VENDOR_MODE_AGREEMENT: 'real' };
+  const start = { identifier: 'a@b.in', name: 'Test Owner', fileName: 'A.pdf', pdfBase64: 'UERG', signPage: '1', signBox: { llx: 1, lly: 2, urx: 3, ury: 4 }, redirectUrl: 'https://uat.example/kyc-return' };
+  const ID = 'DID12345';
+  const status = (body) => run('agreement.status', { documentId: ID }, body, c);
+
+  it('sends our PDF, notifies nobody and opens the page in the same window', async () => {
+    const r = await run('agreement.start', start, { id: ID, access_token: { id: 'GWT9' } }, c);
+    expect(calls[0].url).toBe('https://ext.digio.in:444/v2/client/document/uploadpdf');
+    expect(JSON.parse(calls[0].init.body)).toMatchObject({
+      signers: [{ identifier: 'a@b.in', sign_type: 'aadhaar' }], notify_signers: false, send_sign_link: false, generate_access_token: true,
+      display_on_page: 'custom', sign_coordinates: { 'a@b.in': { 1: [start.signBox] } }, file_data: 'UERG',
+    });
+    expect(r.vendorRef).toBe(ID);
+    expect(r.data.signUrl).toMatch(/^https:\/\/ext\.digio\.in\/#\/gateway\/login\/DID12345\/NDP\w+\/a%40b\.in\?token_id=GWT9&/);
+    await expect(run('agreement.start', { ...start, identifier: null }, {}, c)).rejects.toMatchObject({ code: 'EMAIL_REQUIRED' });
+  });
+  it('is signed only when the document is complete and every signer signed', async () => {
+    const doc = (agreement_status, ...s) => ({ id: ID, agreement_status, signing_parties: s.map((x) => ({ status: x })) });
+    expect((await status(doc('completed', 'signed'))).data.status).toBe('SIGNED');
+    for (const d of [doc('requested', 'requested'), doc('completed'), doc('completed', 'signed', 'requested'), { id: ID }]) expect((await status(d)).data.status).toBe('PENDING');
+    expect((await status(doc('expired', 'expired'))).data.status).toBe('FAILED');
+    await expect(status({ ...doc('completed', 'signed'), id: 'DIDOTHER1' })).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
+  });
+  it('accepts only a real PDF as the signed copy', async () => {
+    const get = (body, code = 200) => callDigio('agreement.download', { documentId: ID }, { envConfig: c, fetchFn: async () => new Response(body, { status: code }) });
+    expect((await get(`%PDF-1.7\n${'x'.repeat(200)}`)).data.pdf.subarray(0, 5).toString()).toBe('%PDF-');
+    await expect(get('{"code":"X"}')).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
+    await expect(get('%PDF-', 400)).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
+    await expect(callDigio('agreement.download', { documentId: '../x' }, { envConfig: c })).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
   });
 });

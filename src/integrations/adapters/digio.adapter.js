@@ -1,5 +1,5 @@
 /**
- * Digio adapter (DigiLocker, GST, PAN-via-DigiLocker, Aadhaar OTP, e-Sign, e-Mandate).
+ * Digio adapter (DigiLocker, bank account, GST, PAN-via-DigiLocker, Aadhaar OTP, e-Sign, e-Mandate).
  * Supports fake mode (default) and real mode (Basic auth with DIGIO_CLIENT_ID / DIGIO_CLIENT_SECRET).
  */
 import { env } from '../../config/env.js';
@@ -45,6 +45,8 @@ function fakeResponse(service, payload) {
       return { ok: true, vendor: VENDOR, vendorRef: payload?.kycSessionId || ref, data: { verified: true, name: payload?.name || 'Ramesh Sharma', dob: '1990-05-14', gender: 'M', addressMasked: 'Ahmedabad, Gujarat' } };
     case 'business.verify':
       return { ok: true, vendor: VENDOR, vendorRef: ref, data: { number: payload?.number || 'UDYAM-GJ-01-0000001', name: 'Shree Sai Mobile Point', address: 'Shop 12, Demo Market, Ahmedabad, Gujarat 380009' } };
+    case 'bank.verify':
+      return { ok: true, vendor: VENDOR, vendorRef: ref, data: { accountLast4: String(payload?.accountNo || '').slice(-4) || '4521', nameAtBank: payload?.holder || 'RAMESH SHARMA', nameMatchScore: 95 } };
     case 'esign.start':
       return { ok: true, vendor: VENDOR, vendorRef: ref, data: { esignSessionId: ref, status: 'OTP_SENT' } };
     case 'esign.verify':
@@ -223,6 +225,114 @@ async function callUdyam(payload, ctx, cfg) {
   return { ok: true, vendor: VENDOR, vendorRef: null, data: readUdyam(res.data, payload.number) };
 }
 
+// Digio's bank error codes that mean the account or IFSC itself is the problem. Every other code is the bank or the network.
+const BAD_ACCOUNT_CODES = new Set(['52', '56', '92', 'M1', 'MJ', 'MS', 'ERR08', 'ERR09', 'P2AM1', 'P2A92']);
+const UNUSABLE_ACCOUNT_CODES = new Set(['57', '84', 'M3', 'M4', 'M5', 'M7']); // closed, frozen, NRE or not allowed
+
+/** Bank account check. PENNY_DROP sends Rs 1 to the account, so one request makes one call and is never repeated here. */
+async function callBank(payload, ctx, cfg) {
+  if (getMissingConfig(VENDOR, 'bank.verify', cfg).length) throw kycError('Digio is not configured', 'VENDOR_NOT_CONFIGURED');
+  let d;
+  try {
+    d = (await vendorFetch(`${String(cfg.DIGIO_BASE_URL).trim().replace(/\/+$/, '')}/v4/client/verify/bank_account`, {
+      method: 'POST',
+      vendor: VENDOR,
+      timeoutMs: ctx.timeoutMs || 20000,
+      fetchFn: ctx.fetchFn || fetch,
+      headers: { Authorization: authHeader(cfg), 'Content-Type': 'application/json' },
+      body: {
+        beneficiary_account_no: payload.accountNo,
+        beneficiary_ifsc: payload.ifsc,
+        validation_mode: cfg.DIGIO_BANK_MODE || 'PENNY_DROP',
+        unique_request_id: makeUuid(),
+      },
+    })).data;
+  } catch (err) {
+    if (![400, 404, 422].includes(err?.httpStatus)) throw err;
+    if (/account|ifsc/i.test(String(err.body?.message || ''))) {
+      throw kycReject('ACCOUNT_NOT_FOUND', 'This bank account could not be verified. Check the account number and IFSC.');
+    }
+    // Not about the account, for example the service is not switched on for us. The code is safe to log; the message may not be.
+    const code = String(err.body?.code || '');
+    throw kycError(`Digio refused the bank check: ${/^[A-Z0-9_]{2,60}$/i.test(code) && !/\d{6}/.test(code) ? code : 'no code'}`);
+  }
+
+  if (typeof d?.verified !== 'boolean') throw kycError(`Digio bank reply has no result. Fields: ${fieldNames(d)}`);
+  if (!d.verified) {
+    const code = String(d.error_code || '').trim().toUpperCase();
+    if (BAD_ACCOUNT_CODES.has(code)) {
+      throw kycReject('ACCOUNT_NOT_FOUND', 'This bank account could not be verified. Check the account number and IFSC.');
+    }
+    if (UNUSABLE_ACCOUNT_CODES.has(code)) throw kycReject('ACCOUNT_NOT_FOUND', 'This account cannot receive payments. Use another bank account.');
+    throw kycReject('BANK_NOT_CONFIRMED', 'The bank did not confirm this account. Check the details, or try again in a few minutes.');
+  }
+  const nameAtBank = String(d.beneficiary_name_with_bank || '').trim();
+  if (!nameAtBank) throw kycReject('BANK_NAME_MISSING', 'The bank did not share the account holder name. Use another bank account.');
+  // The name match score is worked out by our own server
+  return { ok: true, vendor: VENDOR, vendorRef: d.id ? String(d.id) : null, data: { accountLast4: String(payload.accountNo).slice(-4), nameAtBank } };
+}
+
+const DOC_ID = /^[A-Za-z0-9]{6,64}$/;
+
+/** Aadhaar e-Sign of one PDF by one person. The signed state and the signed PDF are always read from Digio, never from the phone. */
+async function callAgreement(service, payload, ctx, cfg) {
+  if (getMissingConfig(VENDOR, service, cfg).length) throw kycError('Digio is not configured', 'VENDOR_NOT_CONFIGURED');
+  const base = String(cfg.DIGIO_BASE_URL).trim().replace(/\/+$/, '');
+  const common = { vendor: VENDOR, timeoutMs: ctx.timeoutMs || 20000, fetchFn: ctx.fetchFn || fetch };
+
+  if (service === 'agreement.start') {
+    const identifier = String(payload?.identifier || '').trim();
+    if (!identifier) throw kycReject('EMAIL_REQUIRED', 'Verify your email first. Digio needs it for e-Sign.');
+    const d = (await vendorFetch(`${base}/v2/client/document/uploadpdf`, {
+      ...common,
+      method: 'POST',
+      headers: { Authorization: authHeader(cfg), 'Content-Type': 'application/json' },
+      body: {
+        signers: [{ identifier, name: payload.name, sign_type: 'aadhaar', reason: 'Dealer agreement' }],
+        expire_in_days: 1,
+        display_on_page: 'custom',
+        sign_coordinates: { [identifier]: { [payload.signPage]: [payload.signBox] } },
+        notify_signers: false,
+        send_sign_link: false,
+        generate_access_token: true,
+        file_name: payload.fileName,
+        file_data: payload.pdfBase64,
+      },
+    })).data;
+    const id = String(d?.id || '');
+    if (!DOC_ID.test(id)) throw kycError('Digio document id missing');
+    const txn = `NDP${makeUuid().replaceAll('-', '').slice(0, 20)}`;
+    const signUrl = gatewayUrl(cfg, { id, txn, identifier, token: d.access_token?.id, redirectUrl: payload.redirectUrl });
+    return { ok: true, vendor: VENDOR, vendorRef: id, data: { signUrl } };
+  }
+
+  const id = String(payload?.documentId || '');
+  if (!DOC_ID.test(id)) throw kycError('Digio document id is not valid');
+  if (service === 'agreement.status') {
+    const d = (await vendorFetch(`${base}/v2/client/document/${id}`, { ...common, method: 'GET', headers: { Authorization: authHeader(cfg) } })).data;
+    if (d?.id !== id) throw kycError('Digio answered for another document');
+    const state = String(d.agreement_status || '').toLowerCase();
+    const parties = Array.isArray(d.signing_parties) ? d.signing_parties : [];
+    const allSigned = parties.length > 0 && parties.every((p) => String(p?.status || '').toLowerCase() === 'signed');
+    const status = state === 'completed' && allSigned ? 'SIGNED' : ['expired', 'failed'].includes(state) ? 'FAILED' : 'PENDING';
+    return { ok: true, vendor: VENDOR, vendorRef: id, data: { status } };
+  }
+
+  // The signed PDF is a file, not JSON, so vendorFetch cannot read it
+  let res;
+  try {
+    res = await common.fetchFn(`${base}/v2/client/document/download?document_id=${id}`, {
+      headers: { Authorization: authHeader(cfg) },
+      signal: AbortSignal.timeout(common.timeoutMs),
+    });
+  } catch (err) {
+    throw new VendorError('Digio download failed', { errorClass: ERROR_CLASS.TECHNICAL, code: err?.name === 'TimeoutError' ? 'VENDOR_TIMEOUT' : 'VENDOR_UNREACHABLE', vendor: VENDOR, retryable: true });
+  }
+  const pdf = res.ok ? Buffer.from(await res.arrayBuffer()) : null;
+  if (!pdf || pdf.length < 100 || pdf.subarray(0, 5).toString('latin1') !== '%PDF-') throw kycError(`Digio sent no signed PDF (http ${res.status})`);
+  return { ok: true, vendor: VENDOR, vendorRef: id, data: { pdf } };
+}
+
 async function callDigilocker(service, payload, ctx, cfg) {
   if (getMissingConfig(VENDOR, service, cfg).length) throw kycError('Digio is not configured', 'VENDOR_NOT_CONFIGURED');
   const base = String(cfg.DIGIO_BASE_URL).trim().replace(/\/+$/, '');
@@ -266,6 +376,8 @@ export async function callDigio(service, payload, ctx = {}) {
     if (getServiceMode(service, cfg) === 'fake') return fakeResponse(service, payload);
     if (service === 'digilocker.start' || service === 'digilocker.status') return callDigilocker(service, payload, ctx, cfg);
     if (service === 'business.verify') return callUdyam(payload, ctx, cfg);
+    if (service === 'bank.verify') return callBank(payload, ctx, cfg);
+    if (service.startsWith('agreement.')) return callAgreement(service, payload, ctx, cfg);
     // Digio's other KYC replies are not mapped to our format yet. Fail instead of passing an unread reply.
     throw new VendorError('Digio is not ready for real KYC calls', {
       errorClass: ERROR_CLASS.TECHNICAL,

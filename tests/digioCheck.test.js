@@ -51,6 +51,51 @@ describe('digio:check', () => {
     expect((await run(['udyam', N], { fetchFn: answer({}, 401) })).fetchFn).toHaveBeenCalledTimes(1);
   });
 
+  it('checks a bank account once and never shows the number, IFSC or name', async () => {
+    const args = ['bank', '123456789012', 'sbin0001234'];
+    const ok = await run(args, { fetchFn: answer({ id: 'BAV1', verified: true, beneficiary_name_with_bank: 'SECRET PERSON' }) });
+    expect(ok.code).toBe(0);
+    expect(ok.text).toContain('VERIFIED, name from the bank: yes');
+    expect(ok.text).not.toMatch(/SECRET|123456789012|SBIN/i);
+    const [url, init] = ok.fetchFn.mock.calls[0];
+    expect(url).toBe('https://sandbox.example/v4/client/verify/bank_account');
+    expect(JSON.parse(init.body)).toMatchObject({ beneficiary_account_no: '123456789012', beneficiary_ifsc: 'SBIN0001234', validation_mode: 'PENNY_DROP' });
+    const no = await run(args, { fetchFn: answer({ verified: false, error_code: 'M5' }) });
+    expect(no.code).toBe(1);
+    expect(no.text).toContain('Digio code: M5');
+    expect(no.text).toContain('NOT VERIFIED');
+    for (const bad of [['bank', '123', 'SBIN0001234'], ['bank', '123456789012', 'WRONG1'], ['bank', '123456789012']]) {
+      expect((await run(bad)).fetchFn).not.toHaveBeenCalled();
+    }
+  });
+
+  it('makes one e-Sign request for a sample page and notifies nobody', async () => {
+    const r = await run(['esign', 'owner@shop.in'], { fetchFn: answer({ id: 'DID1', agreement_status: 'requested', access_token: { id: 'SECRET-TOKEN' } }) });
+    expect(r.code).toBe(0);
+    expect(r.text).toContain('request MADE, access token: yes');
+    expect(r.text).not.toMatch(/SECRET-TOKEN|owner@shop|DID1/);
+    const [url, init] = r.fetchFn.mock.calls[0];
+    expect(url).toBe('https://sandbox.example/v2/client/document/uploadpdf');
+    const body = JSON.parse(init.body);
+    expect(body).toMatchObject({ notify_signers: false, send_sign_link: false, signers: [{ identifier: 'owner@shop.in', sign_type: 'aadhaar' }] });
+    expect(Buffer.from(body.file_data, 'base64').toString('latin1')).toMatch(/^%PDF-1\.4[\s\S]*%%EOF\n$/);
+    expect((await run(['esign', 'not-an-email'])).fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('makes one mandate request with the right config and never shows it', async () => {
+    const cfg = { ...CFG, DIGIO_UPI_CONFIG_ID: 'TSE0000000000UPI', DIGIO_NACH_CONFIG_ID: 'TSE0000000000NACH' };
+    const upi = await run(['upi', 'c@d.in'], { cfg, fetchFn: answer({ id: 'ENA1', access_token: { id: 'SECRET-TOKEN' } }) });
+    expect(upi.code).toBe(0);
+    expect(upi.text).toContain('request MADE, access token: yes');
+    expect(upi.fetchFn.mock.calls[0][0]).toBe('https://sandbox.example/v3/client/mandate/create_form');
+    expect(JSON.parse(upi.fetchFn.mock.calls[0][1].body)).toMatchObject({ auth_mode: 'upi', corporate_config_id: 'TSE0000000000UPI', notify_customer: false, mandate_data: { maximum_amount: 1, frequency: 'MNTH' } });
+    const nach = await run(['nach', 'c@d.in', '123456789012', 'sbin0001234'], { cfg, fetchFn: answer({ code: 'BAD', message: 'TSE0000000000NACH SBIN0001234 123456789012 wrong' }, 400) });
+    expect(JSON.parse(nach.fetchFn.mock.calls[0][1].body)).toMatchObject({ auth_mode: 'API', corporate_config_id: 'TSE0000000000NACH', mandate_data: { management_category: 'L001', customer_account_number: '123456789012', destination_bank_id: 'SBIN0001234' } });
+    expect(nach.text + upi.text).not.toMatch(/TSE0|SBIN|123456789012|SECRET|c@d/i);
+    for (const bad of [['nach', 'c@d.in'], ['nach', 'c@d.in', '12', 'SBIN0001234'], ['upi', 'wrong']]) expect((await run(bad, { cfg })).fetchFn).not.toHaveBeenCalled();
+    expect((await run(['upi', 'c@d.in'])).text).toContain('CONFIG_MISSING: DIGIO_UPI_CONFIG_ID');
+  });
+
   it('makes no call without settings, for the live address, or for wrong input', async () => {
     const cases = [
       [[], {}],

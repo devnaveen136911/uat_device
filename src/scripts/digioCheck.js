@@ -1,10 +1,14 @@
 /**
- * Tries one Digio PAN or Udyam check and shows WHICH fields come back, so we know what can be filled automatically.
+ * Tries one Digio PAN, Udyam, bank account or e-Sign check and shows WHICH fields come back, so we know what can be filled automatically.
  *
  *   npm run digio:check                                       shows missing settings, makes NO call
  *   npm run digio:check -- pan <PAN>                          makes exactly ONE sandbox call
  *   npm run digio:check -- pan <PAN> "<NAME>" <DD/MM/YYYY>    the same, if Digio also asks for these
  *   npm run digio:check -- udyam <UDYAM-XX-00-0000000>       one call, and a second one only if Digio refuses the first
+ *   npm run digio:check -- bank <ACCOUNT> <IFSC>              one call; may send Rs 1 to that account
+ *   npm run digio:check -- esign <EMAIL>                      makes ONE sign request for a sample page; nobody is notified
+ *   npm run digio:check -- upi <EMAIL>                        makes ONE UPI AutoPay request for Rs 1; nothing is debited
+ *   npm run digio:check -- nach <EMAIL> <ACCOUNT> <IFSC>      makes ONE bank mandate request for Rs 1; nothing is debited
  *
  * Digio's public docs say one API checks PAN and "Uaadhaar" (Udyog/Udyam). Their list of document types has
  * UDYAMAADHAAR and UAADHAAR, so these are tried on the PAN path, in that order.
@@ -15,7 +19,7 @@
 import { pathToFileURL } from 'node:url';
 import { env } from '../config/env.js';
 import { makeUuid } from '../utils/crypto.js';
-import { isValidPan, isValidUdyam } from '../utils/validation.js';
+import { isValidIfsc, isValidPan, isValidUdyam } from '../utils/validation.js';
 
 const UDYAM_TYPES = ['UDYAMAADHAAR', 'UAADHAAR'];
 const KEYS = ['DIGIO_BASE_URL', 'DIGIO_CLIENT_ID', 'DIGIO_CLIENT_SECRET'];
@@ -52,8 +56,11 @@ export async function runDigioCheck(args, { cfg = env, fetchFn = fetch, print = 
     return missing.length ? 1 : 0;
   }
   const isUdyam = service === 'udyam';
-  if (!(isUdyam ? args.length === 2 : service === 'pan' && [2, 4].includes(args.length))) {
-    print('Usage: npm run digio:check -- [pan <PAN> ["<NAME>" <DD/MM/YYYY>] | udyam <UDYAM-NUMBER>]');
+  const isBank = service === 'bank';
+  const isEsign = service === 'esign';
+  const isMandate = service === 'upi' || service === 'nach';
+  if (!(isBank ? args.length === 3 : service === 'nach' ? args.length === 4 : isEsign || isMandate ? args.length === 2 : isUdyam ? args.length === 2 : service === 'pan' && [2, 4].includes(args.length))) {
+    print('Usage: npm run digio:check -- [pan <PAN> ["<NAME>" <DD/MM/YYYY>] | udyam <UDYAM-NUMBER> | bank <ACCOUNT> <IFSC> | esign <EMAIL> | upi <EMAIL> | nach <EMAIL> <ACCOUNT> <IFSC>]');
     return 1;
   }
   if (missing.length) {
@@ -78,13 +85,89 @@ export async function runDigioCheck(args, { cfg = env, fetchFn = fetch, print = 
     print('Stopped: Udyam number must be like UDYAM-GJ-01-0012345. No call made.');
     return 1;
   }
-  if (!isUdyam && (!isValidPan(id) || (dob !== undefined && !/^\d{2}\/\d{2}\/\d{4}$/.test(dob)))) {
+  const configName = service === 'upi' ? 'DIGIO_UPI_CONFIG_ID' : 'DIGIO_NACH_CONFIG_ID';
+  const configId = isMandate ? String(cfg[configName] || '').trim() : '';
+  if (isMandate && !/^TSE[A-Z0-9]{10,60}$/.test(configId)) {
+    print(`CONFIG_MISSING: ${configName}. No call made.`);
+    return 1;
+  }
+  const [account, ifsc] = isBank ? [id, name] : [args[2], args[3]];
+  if ((isBank || service === 'nach') && (!/^\d{9,18}$/.test(account) || !isValidIfsc(ifsc))) {
+    print('Stopped: account number must be 9 to 18 digits and IFSC like SBIN0001234. No call made.');
+    return 1;
+  }
+  if ((isEsign || isMandate) && !/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(id)) {
+    print('Stopped: the email address is not correct. No call made.');
+    return 1;
+  }
+  if (!isUdyam && !isBank && !isEsign && !isMandate && (!isValidPan(id) || (dob !== undefined && !/^\d{2}\/\d{2}\/\d{4}$/.test(dob)))) {
     print('Stopped: PAN must be like ABCDE1234F and date of birth like 31/01/1990. No call made.');
     return 1;
   }
 
   const auth = Buffer.from(`${String(cfg.DIGIO_CLIENT_ID).trim()}:${String(cfg.DIGIO_CLIENT_SECRET).trim()}`, 'utf8').toString('base64');
-  const ask = { base, auth, cfg, fetchFn, print, id, name, dob };
+  const ask = { base, auth, cfg, fetchFn, print, id, name, dob, hide: [configId, ifsc] };
+  if (isBank) {
+    const { ok, body } = await callDigio('BANK', {
+      ...ask,
+      path: '/v4/client/verify/bank_account',
+      request: { beneficiary_account_no: id, beneficiary_ifsc: name.toUpperCase(), validation_mode: cfg.DIGIO_BANK_MODE || 'PENNY_DROP', unique_request_id: makeUuid() },
+    });
+    if (ok) print(`Result: ${body?.verified === true ? 'VERIFIED' : 'NOT VERIFIED'}, name from the bank: ${body?.beneficiary_name_with_bank ? 'yes' : 'no'}`);
+    return ok && body?.verified === true ? 0 : 1;
+  }
+  if (isMandate) {
+    const day = (plus) => new Date(Date.now() + plus * 86_400_000).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const common = { maximum_amount: 1, is_recurring: true, customer_name: 'Test Customer', customer_ref_number: `NDPTEST${Date.now()}`.slice(0, 20) };
+    const { ok, body } = await callDigio(service.toUpperCase(), {
+      ...ask,
+      path: '/v3/client/mandate/create_form',
+      request: {
+        customer_identifier: id,
+        auth_mode: service === 'upi' ? 'upi' : 'API',
+        mandate_type: service === 'upi' ? 'create' : 'CREATE',
+        corporate_config_id: configId,
+        notify_customer: false,
+        expire_in_days: 1,
+        generate_access_token: true,
+        mandate_data:
+          service === 'upi'
+            ? { ...common, frequency: 'MNTH', first_collection_date: day(0), final_collection_date: day(180) }
+            : {
+                ...common,
+                frequency: 'Monthly',
+                management_category: 'L001', // loan instalment
+                first_collection_date: day(1),
+                final_collection_date: day(180),
+                customer_account_number: account,
+                customer_account_type: 'savings',
+                destination_bank_id: ifsc.toUpperCase(),
+                destination_bank_name: 'Test Bank',
+              },
+      },
+    });
+    const made = Boolean(body?.id || body?.mandate_id);
+    if (ok) print(`Result: request ${made ? 'MADE' : 'NOT MADE'}, access token: ${body?.access_token?.id ? 'yes' : 'no'}`);
+    return ok && made ? 0 : 1;
+  }
+  if (isEsign) {
+    const { ok, body } = await callDigio('ESIGN', {
+      ...ask,
+      path: '/v2/client/document/uploadpdf',
+      request: {
+        signers: [{ identifier: id, name: 'Test Signer', sign_type: 'aadhaar', reason: 'Sandbox test' }],
+        expire_in_days: 1,
+        display_on_page: 'last',
+        notify_signers: false,
+        send_sign_link: false,
+        generate_access_token: true,
+        file_name: 'sandbox-test.pdf',
+        file_data: samplePdf().toString('base64'),
+      },
+    });
+    if (ok) print(`Result: request ${body?.id ? 'MADE' : 'NOT MADE'}, access token: ${body?.access_token?.id ? 'yes' : 'no'}`);
+    return ok && body?.id ? 0 : 1;
+  }
   if (!isUdyam) return (await callDigio('PAN', ask)).ok ? 0 : 1;
   for (const type of UDYAM_TYPES) {
     const { ok, status } = await callDigio(type, ask);
@@ -95,20 +178,41 @@ export async function runDigioCheck(args, { cfg = env, fetchFn = fetch, print = 
   return 1;
 }
 
-async function callDigio(type, { base, auth, cfg, fetchFn, print, id, name, dob }) {
+/** One page that says it is only a test. */
+function samplePdf() {
+  const text = 'BT /F1 16 Tf 72 720 Td (SANDBOX TEST ONLY - NOT AN AGREEMENT) Tj ET';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${text.length} >>\nstream\n${text}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((body, i) => {
+    const at = pdf.length;
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+    return String(at).padStart(10, '0');
+  });
+  const start = pdf.length;
+  pdf += `xref\n0 6\n0000000000 65535 f \n${offsets.map((o) => `${o} 00000 n \n`).join('')}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${start}\n%%EOF\n`;
+  return Buffer.from(pdf, 'latin1');
+}
+
+async function callDigio(type, { base, auth, cfg, fetchFn, print, id, name, dob, path, request, hide = [] }) {
   const started = Date.now();
   let res;
   let text;
   try {
-    res = await fetchFn(`${base.origin}/v3/client/kyc/fetch_id_data/${type}`, {
+    res = await fetchFn(`${base.origin}${path || `/v3/client/kyc/fetch_id_data/${type}`}`, {
       method: 'POST',
       headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ id_no: id.toUpperCase(), ...(name ? { name, dob } : {}), unique_request_id: makeUuid() }),
-      signal: AbortSignal.timeout(20000),
+      body: JSON.stringify(request || { id_no: id.toUpperCase(), ...(name ? { name, dob } : {}), unique_request_id: makeUuid() }),
+      signal: AbortSignal.timeout(30000),
     });
     text = await res.text();
   } catch (err) {
-    print(`Digio could not be reached (${err?.name === 'TimeoutError' ? 'no answer in 20 seconds' : 'check DIGIO_BASE_URL and internet'}).`);
+    print(`Digio could not be reached (${err?.name === 'TimeoutError' ? 'no answer in 30 seconds' : 'check DIGIO_BASE_URL and internet'}).`);
     return { ok: false, status: 0 };
   }
   let body = null;
@@ -122,11 +226,11 @@ async function callDigio(type, { base, auth, cfg, fetchFn, print, id, name, dob 
   const code = String(body?.code ?? body?.error_code ?? '');
   if (/^[A-Z0-9_]{2,60}$/i.test(code) && !isValidPan(code)) print(`Digio code: ${code}`);
   if (!res.ok) {
-    const reason = safeReason(body, [id, name, dob, String(cfg.DIGIO_CLIENT_ID).trim(), String(cfg.DIGIO_CLIENT_SECRET).trim(), auth]);
+    const reason = safeReason(body, [id, name, dob, ...hide, String(cfg.DIGIO_CLIENT_ID).trim(), String(cfg.DIGIO_CLIENT_SECRET).trim(), auth]);
     if (reason) print(`Digio reason: ${reason}`);
   }
   print(body && typeof body === 'object' ? `Fields: ${describeFields(body).join(', ') || 'none'}` : 'The reply was not JSON.');
-  return { ok: res.ok, status: res.status };
+  return { ok: res.ok, status: res.status, body };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
