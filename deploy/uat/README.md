@@ -10,3 +10,5 @@ restarts the API and checks its health. If something fails, the previous code go
 - Database changes are not undone automatically. The last 10 backups are in `C:\apps\namra-data\backups`.
 - `.env` is never changed. After editing it: `Restart-Service NamraApi`.
 - Log: `C:\apps\namra-data\logs\deploy.log`.
+- Testing from any network: `test-link.ps1` locks the API and prints one secret link. A phone that opens it once works for 30 days.
+  Run it again for a new link (old phones stop). Open port 443 in AWS only while this lock is on.
