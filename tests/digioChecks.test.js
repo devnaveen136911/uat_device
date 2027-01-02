@@ -55,11 +55,23 @@ describe('Digio PAN, GST, liveness and face match', () => {
     expect((await run('face.match', both, { result: 'PASS', score: 88 })).data).toEqual({ faceScore: 88, matched: true });
     expect((await run('face.match', both, { result: 'PASS', score: 40 })).data.matched).toBe(false);
     expect((await run('face.match', both, { result: 'FAIL', score: 88 })).data.matched).toBe(false);
+    // What Digio's face match really answers
+    for (const yes of [true, 'true', 'YES', 'MATCH', 'matched', 'PASS']) expect((await run('face.match', both, { match_result: yes, confidence: 91.2 })).data).toEqual({ faceScore: 91, matched: true });
+    for (const no of [false, 'NO', 'no_match', 'NOT MATCHED', 'FAIL']) expect((await run('face.match', both, { match_result: no, confidence: 12 })).data.matched).toBe(false);
+    expect((await run('face.match', both, { match_result: 'NO', confidence: null })).data).toEqual({ faceScore: 0, matched: false });
+    expect((await run('face.match', both, { match_result: 'YES', confidence: 55 })).data.matched).toBe(false);
+    await expect(run('face.match', both, { match_result: 'MAYBE', confidence: 91 })).rejects.toThrow('Answer: MAYBE');
+    await expect(run('face.match', both, { match_result: 'YES' })).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
     await expect(run('face.match', both, { ok: true })).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
     await expect(run('face.match', { imageBase64: photo }, {})).rejects.toThrow('missing');
     expect(fetchFn).not.toHaveBeenCalled();
   });
   it('says in the log why Digio refused, for example no credits', async () => {
+    const bank = callDigio('bank.verify', { accountNo: '123456789012', ifsc: 'SBIN0001234' }, {
+      envConfig: { ...cfg, VENDOR_MODE_BANK: 'real' },
+      fetchFn: async () => new Response(JSON.stringify({ code: 'NOT_SUFFICIENT_ENTITLEMENTS', message: 'Not enough credits for this account' }), { status: 403, headers: { 'Content-Type': 'application/json' } }),
+    });
+    await expect(bank).rejects.toThrow('Digio refused the bank check: http 403 NOT_SUFFICIENT_ENTITLEMENTS');
     await expect(run('liveness.check', { imageBase64: photo }, { code: 'NOT_SUFFICIENT_ENTITLEMENTS', message: 'x' }, 403)).rejects.toThrow('http 403 NOT_SUFFICIENT_ENTITLEMENTS');
   });
 });

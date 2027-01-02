@@ -342,13 +342,18 @@ async function callFace(service, payload, ctx, cfg) {
   }
   form.append('unique_request_id', makeUuid());
   const d = await postKyc(service, isMatch ? '/v3/client/kyc/facematch' : '/v3/client/kyc/analyze/file/liveness', form, ctx, cfg);
-  const result = String(d?.result || '').toUpperCase();
-  const number = Number(d?.score);
-  if (!['PASS', 'FAIL', 'UNKNOWN'].includes(result) || d?.score === null || !Number.isFinite(number)) {
-    throw kycError(`Digio ${service} reply not understood. Fields: ${fieldNames(d)}`);
+  // The docs say result and score. The face match really answers match_result and confidence (seen on UAT, 2 Jan 2027).
+  const result = String(d?.result ?? d?.match_result ?? '').trim();
+  const pass = /^pass$/i.test(result) || yes(result);
+  const refused = /^(fail|failed|unknown|not matched|no match)$/i.test(result) || no(result);
+  const given = d?.score ?? d?.confidence;
+  const number = parseFloat(given);
+  if ((!pass && !refused) || (pass && !Number.isFinite(number))) {
+    // The answer word is safe to log; anything with digits or longer text is not shown
+    const word = /^[A-Za-z_ -]{1,24}$/.test(result) ? result : result ? 'other' : 'empty';
+    throw kycError(`Digio ${service} reply not understood. Fields: ${fieldNames(d)}. Answer: ${word}, score is ${given === null ? 'null' : typeof given}`);
   }
-  const score = Math.round(number > 0 && number <= 1 ? number * 100 : number);
-  const pass = result === 'PASS';
+  const score = Number.isFinite(number) ? Math.round(number > 0 && number <= 1 ? number * 100 : number) : 0;
   return {
     ok: true,
     vendor: VENDOR,
@@ -380,13 +385,14 @@ async function callBank(payload, ctx, cfg) {
       },
     })).data;
   } catch (err) {
-    if (![400, 404, 422].includes(err?.httpStatus)) throw err;
-    if (/account|ifsc/i.test(String(err.body?.message || ''))) {
+    const noAccess = [401, 403].includes(err?.httpStatus); // wrong key, no credits or not switched on
+    if (!noAccess && ![400, 404, 422].includes(err?.httpStatus)) throw err;
+    if (!noAccess && /account|ifsc/i.test(String(err.body?.message || ''))) {
       throw kycReject('ACCOUNT_NOT_FOUND', 'This bank account could not be verified. Check the account number and IFSC.');
     }
     // Not about the account, for example the service is not switched on for us. The code is safe to log; the message may not be.
     const code = String(err.body?.code || '');
-    throw kycError(`Digio refused the bank check: ${/^[A-Z0-9_]{2,60}$/i.test(code) && !/\d{6}/.test(code) ? code : 'no code'}`);
+    throw kycError(`Digio refused the bank check: http ${err.httpStatus} ${/^[A-Z0-9_]{2,60}$/i.test(code) && !/\d{6}/.test(code) ? code : 'no code'}`);
   }
 
   if (typeof d?.verified !== 'boolean') throw kycError(`Digio bank reply has no result. Fields: ${fieldNames(d)}`);
