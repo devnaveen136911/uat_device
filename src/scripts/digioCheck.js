@@ -7,6 +7,7 @@
  *   npm run digio:check -- udyam <UDYAM-XX-00-0000000>       one call, and a second one only if Digio refuses the first
  *   npm run digio:check -- bank <ACCOUNT> <IFSC>              one call; may send Rs 1 to that account
  *   npm run digio:check -- esign <EMAIL>                      makes ONE sign request for a sample page; nobody is notified
+ *   npm run digio:check -- esign <EMAIL> "<NAME>" <YEAR>      the same, and asks Digio to check the signer's name and birth year
  *   npm run digio:check -- upi <EMAIL>                        makes ONE UPI AutoPay request for Rs 1; nothing is debited
  *   npm run digio:check -- nach <EMAIL> <ACCOUNT> <IFSC>      makes ONE bank mandate request for Rs 1; nothing is debited
  *
@@ -18,6 +19,7 @@
  */
 import { pathToFileURL } from 'node:url';
 import { env } from '../config/env.js';
+import { signerCheck } from '../integrations/adapters/digio.adapter.js';
 import { makeUuid } from '../utils/crypto.js';
 import { isValidIfsc, isValidPan, isValidUdyam } from '../utils/validation.js';
 
@@ -59,8 +61,8 @@ export async function runDigioCheck(args, { cfg = env, fetchFn = fetch, print = 
   const isBank = service === 'bank';
   const isEsign = service === 'esign';
   const isMandate = service === 'upi' || service === 'nach';
-  if (!(isBank ? args.length === 3 : service === 'nach' ? args.length === 4 : isEsign || isMandate ? args.length === 2 : isUdyam ? args.length === 2 : service === 'pan' && [2, 4].includes(args.length))) {
-    print('Usage: npm run digio:check -- [pan <PAN> ["<NAME>" <DD/MM/YYYY>] | udyam <UDYAM-NUMBER> | bank <ACCOUNT> <IFSC> | esign <EMAIL> | upi <EMAIL> | nach <EMAIL> <ACCOUNT> <IFSC>]');
+  if (!(isBank ? args.length === 3 : service === 'nach' ? args.length === 4 : isEsign ? [2, 4].includes(args.length) : isMandate ? args.length === 2 : isUdyam ? args.length === 2 : service === 'pan' && [2, 4].includes(args.length))) {
+    print('Usage: npm run digio:check -- [pan <PAN> ["<NAME>" <DD/MM/YYYY>] | udyam <UDYAM-NUMBER> | bank <ACCOUNT> <IFSC> | esign <EMAIL> ["<NAME>" <YEAR>] | upi <EMAIL> | nach <EMAIL> <ACCOUNT> <IFSC>]');
     return 1;
   }
   if (missing.length) {
@@ -98,6 +100,10 @@ export async function runDigioCheck(args, { cfg = env, fetchFn = fetch, print = 
   }
   if ((isEsign || isMandate) && !/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(id)) {
     print('Stopped: the email address is not correct. No call made.');
+    return 1;
+  }
+  if (isEsign && dob !== undefined && !/^(19|20)\d{2}$/.test(dob)) {
+    print('Stopped: birth year must be like 1990. No call made.');
     return 1;
   }
   if (!isUdyam && !isBank && !isEsign && !isMandate && (!isValidPan(id) || (dob !== undefined && !/^\d{2}\/\d{2}\/\d{4}$/.test(dob)))) {
@@ -161,6 +167,7 @@ export async function runDigioCheck(args, { cfg = env, fetchFn = fetch, print = 
         notify_signers: false,
         send_sign_link: false,
         generate_access_token: true,
+        ...(name ? { signature_verification: signerCheck(id, { name, birthYear: dob }) } : {}),
         file_name: 'sandbox-test.pdf',
         file_data: samplePdf().toString('base64'),
       },

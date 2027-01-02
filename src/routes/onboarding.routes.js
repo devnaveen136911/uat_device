@@ -990,12 +990,20 @@ onboardingRouter.post(
 const realAgreement = () => getServiceMode('agreement.start') === 'real';
 
 /** Sends our PDF to Digio. The owner signs on Digio's page in the same window and comes back to redirectUrl. */
+/** The owner's name and birth year from their real Aadhaar, or null in practice KYC. Digio compares the signer with them. */
+export function agreementOwner(data) {
+  const birthYear = String(data.owner?.dob || '').match(/(?:19|20)\d{2}/)?.[0];
+  return data.owner?.kycReal && data.owner.name && birthYear ? { name: data.owner.name, birthYear } : null;
+}
+
 async function startRealAgreement({ req, res, row, data }) {
   const redirectUrl = req.body?.redirectUrl;
   if (!redirectUrl || !isAllowedRedirect(redirectUrl, { host: req.get('host') })) {
     return sendFail(res, 400, 'VALIDATION_ERROR', 'The return page is not allowed.', req);
   }
   if (!data.owner?.name) return sendFail(res, 409, 'STEP_NOT_ALLOWED', 'Complete the owner KYC first.', req);
+  const owner = agreementOwner(data);
+  if (!owner && env.isProd) return sendFail(res, 409, 'STEP_NOT_ALLOWED', 'Complete the owner KYC with DigiLocker first.', req);
   const pdf = await dealerAgreementPdf({ data });
   const result = await callVendor(
     'agreement.start',
@@ -1007,6 +1015,7 @@ async function startRealAgreement({ req, res, row, data }) {
       signPage: '1',
       signBox: SIGN_BOX,
       redirectUrl,
+      ...(owner ? { owner } : {}),
     },
     { requestId: req.id, applicationId: `draft_${row.draft_id}` },
   );
@@ -1071,8 +1080,11 @@ onboardingRouter.get(
     const meta = { requestId: req.id, applicationId: `draft_${row.draft_id}`, vendor: sess.vendor || undefined };
     // A finished session answers again, in case the first answer never reached the phone
     if (sess.status !== 'SIGNED') {
-      const state = await callVendor('agreement.status', { documentId: sess.vendor_ref }, meta);
+      const state = await callVendor('agreement.status', { documentId: sess.vendor_ref, ownerChecked: Boolean(agreementOwner(data)) }, meta);
       if (!state.ok) return sendFail(res, state.status || 503, state.code || 'SERVICE_BUSY', state.message, req);
+      if (state.data?.status === 'WRONG_SIGNER') {
+        return sendOk(res, { status: 'FAILED', message: 'The Aadhaar used to sign is not the shop owner’s. The owner must sign with their own Aadhaar.' });
+      }
       // A switch back to fake in between must never count as a signature
       if (!realAgreement() || state.data?.status !== 'SIGNED') {
         return sendOk(res, { status: state.data?.status === 'FAILED' ? 'FAILED' : 'PENDING' });

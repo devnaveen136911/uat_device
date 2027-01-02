@@ -2,6 +2,7 @@
  * Digio adapter (DigiLocker, bank account, GST, PAN-via-DigiLocker, Aadhaar OTP, e-Sign, e-Mandate).
  * Supports fake mode (default) and real mode (Basic auth with DIGIO_CLIENT_ID / DIGIO_CLIENT_SECRET).
  */
+import { logger } from '../../config/logger.js';
 import { env } from '../../config/env.js';
 import { ERROR_CLASS, VendorError } from '../errors.js';
 import { vendorFetch } from '../httpClient.js';
@@ -275,6 +276,29 @@ async function callBank(payload, ctx, cfg) {
 const DOC_ID = /^[A-Za-z0-9]{6,64}$/;
 
 /** Aadhaar e-Sign of one PDF by one person. The signed state and the signed PDF are always read from Digio, never from the phone. */
+/**
+ * Digio compares the Aadhaar that signs with the owner's Aadhaar details and refuses another person's signature.
+ * Digio's docs write matchType, abortOnFail, maxAttempt; the real service wants match_type, abort_on_fail, max_attempt.
+ * owner: { name, birthYear } from the owner's own DigiLocker.
+ */
+export function signerCheck(identifier, owner) {
+  return {
+    [identifier]: {
+      abort_on_fail: true,
+      max_attempt: 3,
+      rules: [
+        {
+          operation: 'AND',
+          conditions: [
+            { field: 'YOB', match_type: 'EXACT', value: owner.birthYear },
+            { field: 'NAME', match_type: 'FUZZY', value: owner.name, threshold: 80 },
+          ],
+        },
+      ],
+    },
+  };
+}
+
 async function callAgreement(service, payload, ctx, cfg) {
   if (getMissingConfig(VENDOR, service, cfg).length) throw kycError('Digio is not configured', 'VENDOR_NOT_CONFIGURED');
   const base = String(cfg.DIGIO_BASE_URL).trim().replace(/\/+$/, '');
@@ -295,6 +319,7 @@ async function callAgreement(service, payload, ctx, cfg) {
         notify_signers: false,
         send_sign_link: false,
         generate_access_token: true,
+        ...(payload.owner ? { signature_verification: signerCheck(identifier, payload.owner) } : {}),
         file_name: payload.fileName,
         file_data: payload.pdfBase64,
       },
@@ -314,6 +339,18 @@ async function callAgreement(service, payload, ctx, cfg) {
     const state = String(d.agreement_status || '').toLowerCase();
     const parties = Array.isArray(d.signing_parties) ? d.signing_parties : [];
     const allSigned = parties.length > 0 && parties.every((p) => String(p?.status || '').toLowerCase() === 'signed');
+    if (payload.ownerChecked) {
+      const results = parties.map((p) => {
+        const answer = p?.signature_verification_response;
+        return String(answer?.overall_result || answer?.overallResult || '').toUpperCase();
+      });
+      if (results.includes('FAIL')) return { ok: true, vendor: VENDOR, vendorRef: id, data: { status: 'WRONG_SIGNER' } };
+      // We asked for the check, so a signature without its result does not count
+      if (state === 'completed' && allSigned && !results.every((r) => r === 'PASS')) {
+        logger.warn({ msg: 'Digio signed document has no signer check result', fields: Object.keys(parties[0] || {}) });
+        throw kycError('Digio sent no signer check result');
+      }
+    }
     const status = state === 'completed' && allSigned ? 'SIGNED' : ['expired', 'failed'].includes(state) ? 'FAILED' : 'PENDING';
     return { ok: true, vendor: VENDOR, vendorRef: id, data: { status } };
   }

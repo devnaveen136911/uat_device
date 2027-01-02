@@ -154,6 +154,26 @@ describe('Digio agreement e-Sign', () => {
     expect((await status(doc('expired', 'expired'))).data.status).toBe('FAILED');
     await expect(status({ ...doc('completed', 'signed'), id: 'DIDOTHER1' })).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
   });
+  it('lets only the shop owner sign, when the owner KYC was real', async () => {
+    await run('agreement.start', { ...start, owner: { name: 'Test Owner', birthYear: '1990' } }, { id: ID }, c);
+    expect(JSON.parse(calls[0].init.body).signature_verification['a@b.in']).toMatchObject({
+      abort_on_fail: true, max_attempt: 3, rules: [{ operation: 'AND', conditions: [{ field: 'YOB', match_type: 'EXACT', value: '1990' }, { field: 'NAME', match_type: 'FUZZY', value: 'Test Owner' }] }],
+    });
+    const doc = (state, signed, overallResult) => ({ id: ID, agreement_status: state, signing_parties: [{ status: signed, ...(overallResult ? { signature_verification_response: { overallResult } } : {}) }] });
+    const checked = (body) => run('agreement.status', { documentId: ID, ownerChecked: true }, body, c);
+    expect((await checked(doc('completed', 'signed', 'PASS'))).data.status).toBe('SIGNED');
+    expect((await checked({ ...doc('completed', 'signed'), signing_parties: [{ status: 'signed', signature_verification_response: { overall_result: 'PASS' } }] })).data.status).toBe('SIGNED');
+    expect((await checked(doc('completed', 'signed', 'FAIL'))).data.status).toBe('WRONG_SIGNER');
+    expect((await checked(doc('requested', 'requested', 'FAIL'))).data.status).toBe('WRONG_SIGNER');
+    expect((await checked(doc('requested', 'requested'))).data.status).toBe('PENDING');
+    await expect(checked(doc('completed', 'signed'))).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
+  });
+  it('takes the owner only from a real Aadhaar', async () => {
+    const { agreementOwner } = await import('../src/routes/onboarding.routes.js');
+    expect(agreementOwner({ owner: { kycReal: true, name: 'A B', dob: '1990-01-31' } })).toEqual({ name: 'A B', birthYear: '1990' });
+    expect(agreementOwner({ owner: { kycReal: true, name: 'A B', dob: '31/01/1990' } })).toEqual({ name: 'A B', birthYear: '1990' });
+    for (const owner of [undefined, { kycReal: false, name: 'A', dob: '1990-01-31' }, { kycReal: true, name: 'A', dob: null }]) expect(agreementOwner({ owner })).toBeNull();
+  });
   it('accepts only a real PDF as the signed copy', async () => {
     const get = (body, code = 200) => callDigio('agreement.download', { documentId: ID }, { envConfig: c, fetchFn: async () => new Response(body, { status: code }) });
     expect((await get(`%PDF-1.7\n${'x'.repeat(200)}`)).data.pdf.subarray(0, 5).toString()).toBe('%PDF-');
