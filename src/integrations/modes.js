@@ -2,7 +2,8 @@
  * Real/fake switch for each KYC service, and the check for missing settings.
  *
  * VENDOR_MODE_PAN, _GST, _BANK, _BUSINESS, _DIGILOCKER, _AADHAAR, _FACE, _LIVENESS, _LOCATION and _AGREEMENT are each 'fake' or 'real'.
- * Empty means "use VENDOR_MODE". Services not listed here still follow VENDOR_MODE (OTP follows OTP_MODE).
+ * Empty means "use VENDOR_MODE". Only _AGREEMENT is different: empty means "the same as DigiLocker", so an owner
+ * with a real Aadhaar never signs in practice mode just because the line is missing. Services not listed here still follow VENDOR_MODE (OTP follows OTP_MODE).
  */
 import { env } from '../config/env.js';
 
@@ -45,7 +46,8 @@ export function isKycService(service) {
 }
 
 export function getServiceMode(service, cfg = env) {
-  const own = isKycService(service) ? cfg[`VENDOR_MODE_${SERVICE_GROUP[service]}`] : '';
+  let own = isKycService(service) ? cfg[`VENDOR_MODE_${SERVICE_GROUP[service]}`] : '';
+  if (!own && SERVICE_GROUP[service] === 'AGREEMENT') own = cfg.VENDOR_MODE_DIGILOCKER;
   return (own || cfg.VENDOR_MODE) === 'real' ? 'real' : 'fake';
 }
 

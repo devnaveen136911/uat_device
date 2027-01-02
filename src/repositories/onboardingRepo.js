@@ -172,6 +172,21 @@ export async function getLatestDoneKycSession({ ownerType, ownerRef, step }) {
   return res.recordset[0] || null;
 }
 
+/** The newest KYC session of one kind, finished or not. */
+export async function getLatestKycSession({ ownerType, ownerRef, step }) {
+  const res = await query(
+    `SELECT TOP 1 * FROM dbo.kyc_session
+     WHERE owner_type = @ownerType AND owner_ref = @ownerRef AND step = @step
+     ORDER BY created_at DESC`,
+    {
+      ownerType: [sql.VarChar(20), ownerType],
+      ownerRef: [sql.VarChar(64), String(ownerRef)],
+      step: [sql.VarChar(30), step],
+    },
+  );
+  return res.recordset[0] || null;
+}
+
 export async function updateKycSessionStatus({ kycSessionId, status, resultSummary = null }) {
   await query(
     `UPDATE dbo.kyc_session

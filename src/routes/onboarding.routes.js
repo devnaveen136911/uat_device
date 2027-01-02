@@ -17,6 +17,8 @@ import {
   formatDraftRow,
   getEsignSession,
   getKycSession,
+  getLatestDoneKycSession,
+  getLatestKycSession,
   getLatestApplicationForDraft,
   getOrCreateDraft,
   markAgreementSigned,
@@ -26,6 +28,7 @@ import {
   updateKycSessionStatus,
 } from '../repositories/onboardingRepo.js';
 import { checkSelfie, isAllowedRedirect, saveKycPhoto } from '../services/kycService.js';
+import { logger } from '../config/logger.js';
 import { dealerAgreementPdf, saveSignedAgreement, SIGN_BOX } from '../services/dealerAgreement.js';
 import { savePhotoBuffer } from '../services/photoStore.js';
 import { setRefreshCookie } from '../utils/cookies.js';
@@ -316,6 +319,14 @@ onboardingRouter.post(
   }),
 );
 
+/** The PAN that came with this owner's finished DigiLocker KYC, when it is the PAN asked about. Only its hash is kept with the session. */
+async function panInDigilocker({ row, data, pan }) {
+  if (data.hasGst || !data.owner?.verified || !data.owner.kycReal) return null;
+  const sess = await getLatestDoneKycSession({ ownerType: 'ONBOARDING', ownerRef: row.draft_id, step: 'DIGILOCKER' });
+  const kept = safeJsonParse(sess?.result_summary_json, {}) || {};
+  return kept.panHash && kept.panHash === sha256(pan) ? { panName: kept.panName || data.owner.name } : null;
+}
+
 /** POST /api/v1/onboarding/pan/verify */
 onboardingRouter.post(
   '/pan/verify',
@@ -332,6 +343,23 @@ onboardingRouter.post(
       return sendFail(res, 422, 'VALIDATION_ERROR', 'The shop owner must be 18 or older.', req);
     }
     const { row, data } = await loadDraft(req);
+    // The PAN is corrected to the one in the owner's DigiLocker: that proves it, and the finished KYC stays
+    const fromKyc = await panInDigilocker({ row, data, pan });
+    if (fromKyc) {
+      const nameMatchesPan = fuzzyNameScore(data.owner.name, fromKyc.panName) >= 80;
+      await updateDraft({
+        draftId: row.draft_id,
+        step: data.step,
+        hasGst: data.hasGst,
+        data: {
+          ...data,
+          manualReviewFlag: !nameMatchesPan,
+          owner: { ...data.owner, nameMatchesPan },
+          noGst: { ...(data.noGst || { proofs: [] }), pan, panName: fromKyc.panName, panVerified: true, panPending: false, panFromOwner: true },
+        },
+      });
+      return sendOk(res, { pan, panName: fromKyc.panName, status: 'VALID', ownerKept: true });
+    }
     // The owner's own DigiLocker details are used when we already have them, so nothing is typed
     const known = !name && data.owner?.verified && data.owner?.kycReal ? data.owner : null;
     const details = known ? { name: known.name, dob: known.dob } : { ...(name ? { name } : {}), ...(dob ? { dob } : {}) };
@@ -542,7 +570,13 @@ async function saveOwnerKyc({ row, data: before, kycSessionId, kyc, kycPhotoId =
   await updateKycSessionStatus({
     kycSessionId,
     status: 'DONE',
-    resultSummary: { verified: true, matchScore, nameMatchesPan, ...(kycPhotoId ? { kycPhotoId } : {}) },
+    resultSummary: {
+      verified: true,
+      matchScore,
+      nameMatchesPan,
+      ...(kycPhotoId ? { kycPhotoId } : {}),
+      ...(kycReal && kyc?.pan ? { panHash: sha256(kyc.pan), panName: kyc.panName || kyc.name } : {}),
+    },
   });
   return shown;
 }
@@ -619,7 +653,52 @@ onboardingRouter.post(
   }),
 );
 
-/** POST /api/v1/onboarding/owner/digilocker */
+/** What the app shows for an owner whose KYC is already saved. */
+function savedOwner(data) {
+  const { name, dob, gender, addressMasked, nameMatchesPan } = data.owner;
+  return { status: 'DONE', name, dob, gender, addressMasked, nameMatchesPan, last4: data.owner.aadhaarLast4 || null };
+}
+
+/** Asks the vendor for one DigiLocker session and saves the owner when it is finished: { failed } | { saved } | {} while it is open. */
+async function readDigilockerResult({ row, data, sess, requestId }) {
+  const kycSessionId = sess.kyc_session_id;
+  const result = await callVendor(
+    'digilocker.status',
+    { kycSessionId },
+    { requestId, applicationId: `draft_${row.draft_id}`, vendor: sess.vendor || undefined },
+  );
+  if (!result.ok) return { failed: result };
+  if (result.data?.status !== 'DONE') return {};
+  const kycPhotoId = await saveKycPhoto({
+    photoBase64: result.data.photoBase64,
+    ownerType: 'ONBOARDING',
+    ownerRef: row.draft_id,
+    requestId,
+  });
+  const saved = await saveOwnerKyc({
+    row, data, kycSessionId, kyc: result.data, kycPhotoId, kycReal: getServiceMode('digilocker.status') === 'real', requestId,
+  });
+  return { saved };
+}
+
+const RESUME_MS = 30 * 60 * 1000;
+
+/**
+ * The owner taps the button again although DigiLocker was finished, for example when the answer came late or was lost on the way.
+ * Then that result is used, so Aadhaar, OTP and PIN are not asked twice. Any doubt returns null and a new session starts.
+ */
+async function resumeDigilocker({ row, data, requestId }) {
+  const sess = await getLatestKycSession({ ownerType: 'ONBOARDING', ownerRef: row.draft_id, step: 'DIGILOCKER' });
+  if (!sess) return null;
+  if (sess.status === 'DONE') return data.owner?.verified ? savedOwner(data) : null;
+  if (sess.status !== 'PENDING' || Date.now() - new Date(sess.created_at).getTime() > RESUME_MS) return null;
+  const { saved } = await readDigilockerResult({ row, data, sess, requestId });
+  if (!saved) return null;
+  logger.info({ msg: 'DigiLocker result found without asking the owner again', requestId });
+  return { status: 'DONE', ...saved };
+}
+
+/** POST /api/v1/onboarding/owner/digilocker. canResume: the app understands an answer with status DONE and no page to open. */
 onboardingRouter.post(
   '/owner/digilocker',
   kycRateLimit,
@@ -628,6 +707,10 @@ onboardingRouter.post(
     const { row, data } = await loadDraft(req);
     if (!isAllowedRedirect(req.body?.redirectUrl, { host: req.get('host') })) {
       return sendFail(res, 400, 'VALIDATION_ERROR', 'The return page is not allowed.', req);
+    }
+    if (req.body?.canResume === true) {
+      const resumed = await resumeDigilocker({ row, data, requestId: req.id });
+      if (resumed) return sendOk(res, resumed);
     }
     const result = await callVendor(
       'digilocker.start',
@@ -669,30 +752,12 @@ onboardingRouter.get(
     }
     // The Aadhaar data can be read only once, so a finished session answers from what we saved
     if (sess.status === 'DONE' && safeJsonParse(sess.result_summary_json, {})?.verified && data.owner?.verified) {
-      const { name, dob, gender, addressMasked, nameMatchesPan } = data.owner;
-      return sendOk(res, { status: 'DONE', name, dob, gender, addressMasked, nameMatchesPan, last4: data.owner.aadhaarLast4 || null });
+      return sendOk(res, savedOwner(data));
     }
 
-    const result = await callVendor(
-      'digilocker.status',
-      { kycSessionId },
-      { requestId: req.id, applicationId: `draft_${row.draft_id}`, vendor: sess.vendor || undefined },
-    );
-    if (!result.ok) {
-      return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
-    }
-    if (result.data?.status !== 'DONE') return sendOk(res, { status: 'PENDING' });
-
-    const kycPhotoId = await saveKycPhoto({
-      photoBase64: result.data.photoBase64,
-      ownerType: 'ONBOARDING',
-      ownerRef: row.draft_id,
-      requestId: req.id,
-    });
-    const saved = await saveOwnerKyc({
-      row, data, kycSessionId, kyc: result.data, kycPhotoId, kycReal: getServiceMode('digilocker.status') === 'real', requestId: req.id,
-    });
-    return sendOk(res, { status: 'DONE', ...saved });
+    const { failed: result, saved } = await readDigilockerResult({ row, data, sess, requestId: req.id });
+    if (result) return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
+    return sendOk(res, saved ? { status: 'DONE', ...saved } : { status: 'PENDING' });
   }),
 );
 
@@ -989,6 +1054,14 @@ onboardingRouter.post(
 
 const realAgreement = () => getServiceMode('agreement.start') === 'real';
 
+/** Practice signing is never allowed on the live server, whatever the settings say. */
+function refusePracticeSign(req, res) {
+  if (!env.isProd) return false;
+  logger.error({ msg: 'Practice e-Sign refused in production. Set VENDOR_MODE_AGREEMENT=real', requestId: req.id });
+  sendFail(res, 503, 'SERVICE_BUSY', 'e-Sign is not available right now. Please try again later.', req);
+  return true;
+}
+
 /** Sends our PDF to Digio. The owner signs on Digio's page in the same window and comes back to redirectUrl. */
 /** The owner's name and birth year from their real Aadhaar, or null in practice KYC. Digio compares the signer with them. */
 export function agreementOwner(data) {
@@ -1109,6 +1182,7 @@ onboardingRouter.post(
       return sendFail(res, 409, 'STEP_NOT_ALLOWED', 'Activate your account and set MPIN first.', req);
     }
     if (realAgreement()) return startRealAgreement({ req, res, row, data });
+    if (refusePracticeSign(req, res)) return undefined;
 
     const result = await callVendor(
       'esign.start',
@@ -1148,6 +1222,12 @@ onboardingRouter.post(
     // The typed OTP belongs to practice mode only. A session opened at Digio is finished by asking Digio.
     if (!sess || sess.owner_type !== 'ONBOARDING' || String(sess.owner_ref) !== String(row.draft_id) || sess.status === 'PENDING' || realAgreement()) {
       return sendFail(res, 404, 'NOT_FOUND', 'e-Sign session not found.', req);
+    }
+    if (refusePracticeSign(req, res)) return undefined;
+    // Practice mode: only the fixed test OTP, so an old or random number is refused here too
+    const testOtp = String(env.FAKE_OTP_CODE || '').trim();
+    if (testOtp && otp !== testOtp) {
+      return sendFail(res, 422, 'OTP_INVALID', 'Wrong OTP. This is practice mode: use the test OTP.', req);
     }
 
     const result = await callVendor(

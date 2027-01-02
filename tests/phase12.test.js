@@ -126,8 +126,10 @@ vi.mock('../src/repositories/onboardingRepo.js', () => ({
   }),
   formatDraftRow: (row) => ({ ...JSON.parse(row.data_json), mobile: row.mobile_masked, mobileVerified: true }),
   savePhotoMetadata: vi.fn(async (m) => { store.photos.push(m); }),
-  createKycSession: vi.fn(async (s) => { store.kycSessions.push({ ...s, kyc_session_id: s.kycSessionId, owner_type: s.ownerType, owner_ref: s.ownerRef }); }),
+  createKycSession: vi.fn(async (s) => { store.kycSessions.push({ created_at: new Date(), ...s, kyc_session_id: s.kycSessionId, owner_type: s.ownerType, owner_ref: s.ownerRef }); }),
   getKycSession: vi.fn(async (id) => store.kycSessions.find((s) => s.kyc_session_id === id) || null),
+  getLatestKycSession: vi.fn(async ({ ownerType, ownerRef, step }) =>
+    store.kycSessions.filter((s) => s.owner_type === ownerType && String(s.owner_ref) === String(ownerRef) && s.step === step).pop() || null),
   updateKycSessionStatus: vi.fn(async ({ kycSessionId, status, resultSummary }) => {
     const s = store.kycSessions.find((x) => x.kyc_session_id === kycSessionId);
     if (s) {
@@ -421,6 +423,23 @@ describe('Phase 12 onboarding flow (API_CONTRACT §2, §3)', () => {
       .set(authHdr)
       .set('Idempotency-Key', 'onb-es-1');
     expect(esStart.status).toBe(200);
+
+    // Practice mode: an old or random OTP is refused, and the live server never signs in practice mode
+    const before = { otp: env.FAKE_OTP_CODE, prod: env.isProd };
+    const sign = (key, otp) => request(app).post('/api/v1/onboarding/agreement/esign/verify').set(authHdr)
+      .set('Idempotency-Key', key).send({ esignSessionId: esStart.body.data.esignSessionId, otp });
+    try {
+      env.FAKE_OTP_CODE = '123456';
+      const old = await sign('onb-es-old', '908172');
+      expect([old.status, old.body.code]).toEqual([422, 'OTP_INVALID']);
+      env.isProd = true;
+      expect((await sign('onb-es-prod', '123456')).status).toBe(503);
+      const start = await request(app).post('/api/v1/onboarding/agreement/esign').set(authHdr).set('Idempotency-Key', 'onb-es-prod-start');
+      expect(start.status).toBe(503);
+    } finally {
+      env.FAKE_OTP_CODE = before.otp;
+      env.isProd = before.prod;
+    }
 
     const esDone = await request(app)
       .post('/api/v1/onboarding/agreement/esign/verify')
@@ -880,6 +899,41 @@ describe('No GST: PAN and shop details without typing', () => {
     env.VENDOR_MODE_DIGILOCKER = '';
   });
 
+  it('asks for DigiLocker once: a late result is found again, and correcting the PAN keeps the finished KYC', async () => {
+    env.VENDOR_MODE_DIGILOCKER = 'real';
+    const count = (service) => store.vendorCalls.filter((c) => c.service === service).length;
+    const begin = (key, more = { canResume: true }) => post('/owner/digilocker', key, { redirectUrl: `${env.CORS_ORIGINS[0]}/kyc-return`, ...more });
+    store.vendorOverrides['pan.verify'] = waitForDetails(() => ({ ok: false, status: 503, code: 'SERVICE_BUSY', message: 'x' }));
+    await request(app).patch(`${api}/draft`).set(auth).send({ hasGst: false });
+    await post('/pan/verify', 'ng-50', { pan: 'PQRSE1234F' }); // typed wrongly
+
+    store.vendorOverrides['digilocker.status'] = () => ({ ok: true, data: { status: 'PENDING' } });
+    await begin('ng-51');
+    expect((await begin('ng-52')).body.data.consentUrl).toBeDefined(); // not finished: DigiLocker opens again
+    expect(count('digilocker.start')).toBe(2);
+
+    store.vendorOverrides['digilocker.status'] = () => ({ ok: true, data: { status: 'DONE', name: 'Ramesh Sharma', dob: '1990-01-31', last4: '7859', pan: 'ABCDE1234F', panName: 'RAMESH SHARMA' } });
+    expect((await begin('ng-53')).body.data).toMatchObject({ status: 'DONE', name: 'Ramesh Sharma', panBlocks: true });
+    expect((await begin('ng-54')).body.data).toMatchObject({ status: 'DONE', last4: '7859' });
+    expect(count('digilocker.start')).toBe(2);
+
+    const calls = store.vendorCalls.length;
+    expect((await post('/pan/verify', 'ng-55', { pan: 'ABCDE1234F' })).body.data).toEqual({ pan: 'ABCDE1234F', panName: 'RAMESH SHARMA', status: 'VALID', ownerKept: true });
+    expect(store.vendorCalls.length).toBe(calls);
+    expect(draft().owner).toMatchObject({ verified: true, nameMatchesPan: true });
+    expect(draft().noGst).toMatchObject({ pan: 'ABCDE1234F', panVerified: true });
+    expect(draft().manualReviewFlag).toBe(false);
+
+    // A PAN of somebody else still removes the KYC, and "do again" still opens DigiLocker
+    store.vendorOverrides['pan.verify'] = () => ({ ok: false, status: 422, code: 'PAN_DETAILS_MISMATCH', message: 'x' });
+    await post('/pan/verify', 'ng-56', { pan: 'LMNPE1234K' });
+    expect(draft().owner).toEqual({});
+    store.kycSessions.forEach((x) => { x.status = 'DONE'; }); // the test vendor gives every session the same id
+    await begin('ng-57');
+    expect(count('digilocker.start')).toBe(3);
+    env.VENDOR_MODE_DIGILOCKER = '';
+  });
+
   it('another PAN removes the old owner KYC and bank account', async () => {
     await request(app).patch(`${api}/draft`).set(auth).send({ hasGst: false });
     await post('/pan/verify', 'ng-30', { pan: 'ABCDE1234F' });
@@ -897,5 +951,29 @@ describe('No GST: PAN and shop details without typing', () => {
     expect((await at(200)).body.data.shop.location.accuracy).toBe(200);
     await request(app).delete(`${api}/draft`).set(auth);
     expect((await at(201)).body.data.shop.location).toBeNull();
+  });
+});
+
+describe('a loan file starts with the mobile number only', () => {
+  it('never sends the waiting text as a name, then takes the name from PAN and Aadhaar', async () => {
+    const auth = { Authorization: `Bearer ${signAccessToken({ retailerId: 1, retailerCode: 'NDP-R-1045' })}` };
+    store.verifyTokens.push({ tokenHash: sha256('tok-mob'), purpose: 'CUSTOMER_CONSENT', mobile_hash: sha256('9811117777'), mobile_masked: 'XXXXXX7777' });
+    const created = await request(app).post('/api/v1/loans').set(auth).set('Idempotency-Key', 'mb-1').send({ verificationToken: 'tok-mob' });
+    expect(created.status).toBe(201);
+    expect(created.body.data.customerName).toBe('New customer');
+    const base = `/api/v1/loans/${created.body.data.fileNo}`;
+    const pan = (key, body) => request(app).post(`${base}/kyc/pan`).set(auth).set('Idempotency-Key', key).send({ pan: 'ABCDE1234F', ...body });
+
+    store.vendorOverrides['pan.verify'] = (p) =>
+      p.name ? { ok: true, vendor: 'digio', data: { panName: p.name, dob: p.dob } } : { ok: false, status: 422, code: 'PAN_DETAILS_REQUIRED', message: 'Enter details' };
+    expect((await pan('mb-2', {})).body.code).toBe('PAN_DETAILS_REQUIRED');
+    expect(store.vendorCalls.at(-1).payload).toEqual({ pan: 'ABCDE1234F' });
+    expect((await pan('mb-3', { name: 'RAMESH SHARMA', dob: '1990-05-14' })).status).toBe(200);
+    expect(store.loans[0].customer_name).toBe('RAMESH SHARMA');
+
+    await request(app).post(`${base}/kyc/digilocker`).set(auth).set('Idempotency-Key', 'mb-4').send({ redirectUrl: `${env.CORS_ORIGINS[0]}/kyc-return` });
+    store.vendorOverrides['digilocker.status'] = () => ({ ok: true, vendor: 'digio', data: { status: 'DONE', name: 'Ramesh K Sharma', dob: '1990-05-14', last4: '7777' } });
+    expect((await request(app).get(`${base}/kyc/digilocker/dl-1`).set(auth)).body.data.status).toBe('DONE');
+    expect(store.loans[0].customer_name).toBe('Ramesh K Sharma');
   });
 });

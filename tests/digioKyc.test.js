@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { callDigio } from '../src/integrations/adapters/digio.adapter.js';
 import { callGridlines } from '../src/integrations/adapters/gridlines.adapter.js';
-import { getMissingConfig } from '../src/integrations/modes.js';
+import { getMissingConfig, getServiceMode } from '../src/integrations/modes.js';
 import { withDefaultRoutes } from '../src/integrations/routeStore.js';
 
 const cfg = { VENDOR_MODE: 'fake', VENDOR_MODE_DIGILOCKER: 'real', DIGIO_BASE_URL: 'https://ext.digio.in:444', DIGIO_CLIENT_ID: 'id', DIGIO_CLIENT_SECRET: 'sec' };
@@ -180,5 +180,15 @@ describe('Digio agreement e-Sign', () => {
     await expect(get('{"code":"X"}')).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
     await expect(get('%PDF-', 400)).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
     await expect(callDigio('agreement.download', { documentId: '../x' }, { envConfig: c })).rejects.toMatchObject({ code: 'VENDOR_BAD_RESPONSE' });
+  });
+});
+
+describe('agreement mode when its own line is missing', () => {
+  const mode = (cfg) => getServiceMode('agreement.start', { VENDOR_MODE: 'fake', ...cfg });
+  it('follows DigiLocker, and an explicit value still wins', () => {
+    expect(mode({ VENDOR_MODE_DIGILOCKER: 'real' })).toBe('real');
+    expect(mode({ VENDOR_MODE_AGREEMENT: '', VENDOR_MODE_DIGILOCKER: 'real' })).toBe('real');
+    expect(mode({ VENDOR_MODE_AGREEMENT: 'fake', VENDOR_MODE_DIGILOCKER: 'real' })).toBe('fake');
+    expect(mode({})).toBe('fake');
   });
 });

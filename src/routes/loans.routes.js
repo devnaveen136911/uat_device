@@ -55,6 +55,13 @@ import {
 const router = Router();
 router.use(authenticate);
 
+/**
+ * A file starts with the mobile number only. Until PAN or Aadhaar gives the real name it shows this text,
+ * which must never be sent to a vendor or used as a name.
+ */
+const NAME_PENDING = 'New customer';
+const knownName = (row) => (row.customer_name && row.customer_name !== NAME_PENDING ? row.customer_name : '');
+
 const ALLOWED_LOAN_PHOTO_KINDS = new Set(['invoice', 'customer_with_phone', 'box', 'other']);
 const PROCESSING_GST_PCT = 18;
 
@@ -114,14 +121,11 @@ router.post(
   idempotency({ required: true }),
   asyncHandler(async (req, res) => {
     const verificationToken = String(req.body?.verificationToken || '').trim();
-    const customerName = String(req.body?.customerName || '').trim().slice(0, 120);
+    const customerName = String(req.body?.customerName || '').trim().slice(0, 120) || NAME_PENDING;
     const productId = req.body?.productId ? String(req.body.productId).trim() : null;
 
     if (!verificationToken) {
       return sendFail(res, 401, 'TOKEN_INVALID', 'Customer mobile OTP verification token is required.', req);
-    }
-    if (!customerName) {
-      return sendFail(res, 400, 'VALIDATION_ERROR', 'Customer name is required.', req);
     }
 
     const tokenRow = await findValidVerificationToken(sha256(verificationToken), 'CUSTOMER_CONSENT');
@@ -337,21 +341,21 @@ router.post(
       return sendFail(res, 422, 'PAN_INVALID', 'Enter a valid 10-character PAN.', req);
     }
 
-    const name = String(req.body?.name || row.customer_name || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+    const name = String(req.body?.name || knownName(row)).trim().replace(/\s+/g, ' ').slice(0, 120);
     const dob = parseDob(req.body?.dob);
     if (dob && !isAdult(dob)) {
       return sendFail(res, 422, 'VALIDATION_ERROR', 'The customer must be 18 or older.', req);
     }
     const result = await callVendor(
       'pan.verify',
-      { pan, name, ...(dob ? { dob } : {}) },
+      { pan, ...(name ? { name } : {}), ...(dob ? { dob } : {}) },
       { requestId: req.id, applicationId: row.file_no, idempotencyKey: req.get('Idempotency-Key') },
     );
     if (!result.ok) {
       return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
     }
 
-    const panName = result.data?.panName || row.customer_name;
+    const panName = result.data?.panName || name || null;
     await updateLoanFileFields({
       fileNo: row.file_no,
       retailerId: req.retailer.retailerId,
@@ -359,6 +363,7 @@ router.post(
         pan: [sql.Char(10), pan],
         pan_name: [sql.NVarChar(120), panName],
         pan_verified: [sql.Bit, 1],
+        ...(panName && !knownName(row) ? { customer_name: [sql.NVarChar(120), panName] } : {}),
         ...(result.data?.dob ? { dob: [sql.VarChar(20), result.data.dob] } : {}),
       },
     });
@@ -500,15 +505,15 @@ router.post(
     }
     const result = await callVendor(
       'aadhaar.verify',
-      { kycSessionId, otp, name: row.pan_name || row.customer_name },
+      { kycSessionId, otp, name: row.pan_name || knownName(row) || undefined },
       { requestId: req.id, applicationId: row.file_no },
     );
     if (!result.ok) {
       return sendFail(res, result.status || 503, result.code || 'SERVICE_BUSY', result.message, req);
     }
 
-    const name = result.data?.name || row.customer_name;
-    if (row.pan_name && fuzzyNameScore(name, row.pan_name) < 60) {
+    const name = result.data?.name || row.pan_name || knownName(row) || null;
+    if (row.pan_name && name && fuzzyNameScore(name, row.pan_name) < 60) {
       return sendFail(res, 422, 'KYC_NAME_MISMATCH', 'Aadhaar name does not match PAN name.', req);
     }
 
@@ -628,6 +633,8 @@ router.get(
       fileNo: row.file_no,
       retailerId: req.retailer.retailerId,
       fields: {
+        // The name on the loan papers comes from Aadhaar, as already happens after an Aadhaar OTP
+        customer_name: [sql.NVarChar(120), String(kyc.name).slice(0, 120)],
         ...(kyc.last4 ? { aadhaar_last4: [sql.Char(4), kyc.last4] } : {}),
         aadhaar_verified: [sql.Bit, 1],
         dob: [sql.VarChar(20), kyc.dob || null],
