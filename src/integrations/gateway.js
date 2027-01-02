@@ -10,7 +10,7 @@ import { logger } from '../config/logger.js';
 import { ADAPTERS } from './adapters/index.js';
 import { alertCircuitOpen } from './alerts.js';
 import { ERROR_CLASS, getErrorClass } from './errors.js';
-import { getMissingConfig, getServiceMode } from './modes.js';
+import { getChosenVendor, getMissingConfig, getServiceMode } from './modes.js';
 import {
   getRoutesForService,
   readVendorHealth,
@@ -168,7 +168,8 @@ function serviceBusyResponse() {
 export async function callVendor(service, payload, meta = {}) {
   // meta.vendor: a started session must be finished with the same vendor, or one vendor was chosen in the settings
   const allRoutes = await deps.getRoutesForService(service);
-  const routes = meta.vendor ? allRoutes?.filter((r) => r.vendor === meta.vendor) : allRoutes;
+  const only = meta.vendor || getChosenVendor(service, meta.envConfig);
+  const routes = only ? allRoutes?.filter((r) => r.vendor === only) : allRoutes;
   if (!routes || routes.length === 0) {
     logger.warn({ msg: 'No enabled vendor routes for service', service, requestId: meta.requestId });
     return serviceBusyResponse();

@@ -65,6 +65,11 @@ const schema = z.object({
   DIGILOCKER_VENDOR: z.enum(['', 'gridlines', 'digio']).optional().default(''),
   // Which vendor checks the bank account; empty = gridlines. Never both: each check can send money
   BANK_VENDOR: z.enum(['', 'gridlines', 'digio']).optional().default(''),
+  // Which vendor does these checks in real mode; empty = gridlines
+  PAN_VENDOR: z.enum(['', 'gridlines', 'digio']).optional().default(''),
+  GST_VENDOR: z.enum(['', 'gridlines', 'digio']).optional().default(''),
+  FACE_VENDOR: z.enum(['', 'gridlines', 'digio']).optional().default(''),
+  LIVENESS_VENDOR: z.enum(['', 'gridlines', 'digio']).optional().default(''),
 
   // OTP (Smartflo SMS primary, WhatsApp backup)
   OTP_MODE: z.enum(['', 'fake', 'real']).optional().default(''),

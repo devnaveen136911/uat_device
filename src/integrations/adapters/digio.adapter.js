@@ -226,6 +226,137 @@ async function callUdyam(payload, ctx, cfg) {
   return { ok: true, vendor: VENDOR, vendorRef: null, data: readUdyam(res.data, payload.number) };
 }
 
+/** One call for an ID number or a photo. A refusal (no credits, not switched on) is logged with Digio's code, never with the input. */
+async function postKyc(service, path, body, ctx, cfg, notFound) {
+  if (getMissingConfig(VENDOR, service, cfg).length) throw kycError('Digio is not configured', 'VENDOR_NOT_CONFIGURED');
+  const isForm = body instanceof FormData;
+  try {
+    return (await vendorFetch(`${String(cfg.DIGIO_BASE_URL).trim().replace(/\/+$/, '')}${path}`, {
+      method: 'POST',
+      vendor: VENDOR,
+      timeoutMs: ctx.timeoutMs || 20000,
+      fetchFn: ctx.fetchFn || fetch,
+      headers: { Authorization: authHeader(cfg), ...(isForm ? {} : { 'Content-Type': 'application/json' }) },
+      body,
+    })).data;
+  } catch (err) {
+    const code = String(err.body?.code || '');
+    const text = String(err.body?.message || '');
+    // Digio answers an unknown number with this 500 (seen with Udyam on 30 Dec 2026)
+    if (notFound && err?.httpStatus === 500 && code === 'SYSTEM_ERROR' && /fetching ID details/i.test(text)) throw notFound();
+    if ([400, 401, 403, 404, 422].includes(err?.httpStatus)) {
+      throw kycError(`Digio refused ${service}: http ${err.httpStatus} ${/^[A-Z0-9_]{2,60}$/i.test(code) && !/\d{6}/.test(code) ? code : 'no code'}`);
+    }
+    throw err;
+  }
+}
+
+const yes = (v) => /^(y|yes|true|match|matched)$/i.test(String(v ?? '').trim());
+const no = (v) => /^(n|no|false|no_match|not_matched|mismatch)$/i.test(String(v ?? '').trim());
+
+/** Digio does not give the name on a PAN. It compares the name and date of birth we send. */
+async function callPan(payload, ctx, cfg) {
+  const day = String(payload?.dob || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!payload?.name || !day) throw kycReject('PAN_DETAILS_REQUIRED', 'Enter the name and date of birth exactly as on the PAN card.');
+  const notFound = () => kycReject('PAN_NOT_FOUND', 'This PAN is not valid. Check the number and try again.');
+  const d = await postKyc('pan.verify', '/v3/client/kyc/fetch_id_data/PAN', {
+    id_no: payload.pan, name: payload.name, dob: `${day[3]}/${day[2]}/${day[1]}`, unique_request_id: makeUuid(),
+  }, ctx, cfg, notFound);
+  const status = String(d?.status || '').trim().toUpperCase();
+  const checks = [['name', d?.name_as_per_pan_match], ['date of birth', d?.date_of_birth_match]];
+  if (/INVALID|INACTIVE|NOT[ _]?FOUND|FAKE|DEACTIVATED|DELETED/.test(status)) throw notFound();
+  if (!/VALID|ACTIVE|^E$|SUCCESS/.test(status) || !checks.every(([, v]) => yes(v) || no(v))) {
+    throw kycError(`Digio PAN reply not understood. Fields: ${fieldNames(d)}`);
+  }
+  const wrong = checks.filter(([, v]) => !yes(v)).map(([what]) => what).join(' and ');
+  if (wrong) throw kycReject('PAN_DETAILS_MISMATCH', `The ${wrong} did not match the PAN card. Check and try again.`);
+  return { ok: true, vendor: VENDOR, vendorRef: null, data: { pan: payload.pan, panName: payload.name, dob: payload.dob, status: 'VALID' } };
+}
+
+const plainKey = (k) => String(k).toLowerCase().replace(/[^a-z]/g, '');
+
+/** The value of the first of these keys, nearest to the top of the reply. Spaces, case and underscores in the keys do not matter. */
+function findValue(root, keys) {
+  for (const key of keys) {
+    let level = [root];
+    for (let depth = 0; depth < 5 && level.length; depth += 1) {
+      for (const node of level) {
+        for (const [k, v] of Object.entries(node)) if (plainKey(k) === key && v !== null && v !== '') return v;
+      }
+      level = level.flatMap((node) => Object.values(node)).filter((v) => v && typeof v === 'object');
+    }
+  }
+  return null;
+}
+
+const asText = (v) => {
+  if (v && typeof v === 'object') return Object.values(v).map(asText).filter((s) => /[A-Za-z0-9]/.test(s)).join(', ');
+  return v === null || v === undefined || typeof v === 'boolean' ? '' : String(v).trim();
+};
+
+/** Digio's docs do not show the GST reply, so the usual names of each field are accepted. Anything unclear is refused and its field names logged. */
+function readGst(d, gstin) {
+  const legalName = asText(findValue(d, ['legalname', 'legalnameofbusiness', 'lgnm'])) || null;
+  const tradeName = asText(findValue(d, ['tradename', 'tradenameofbusiness', 'tradenam'])) || null;
+  const raw = asText(findValue(d, ['gstinstatus', 'gststatus', 'gstnstatus', 'registrationstatus', 'sts', 'status'])).toUpperCase();
+  const answered = asText(findValue(d, ['gstin', 'gstinnumber', 'gstnumber'])).toUpperCase();
+  const status = raw.startsWith('CANCEL') ? 'CANCELLED' : raw.startsWith('ACTIV') ? 'ACTIVE' : /^(INACTIV|SUSPEND|PROVISION)/.test(raw) ? 'INACTIVE' : null;
+  if ((!legalName && !tradeName) || !status) {
+    const names = new Set(JSON.stringify(d ?? null).match(/"[A-Za-z][A-Za-z _().\/-]{0,50}"(?=:)/g) || []);
+    throw kycError(`Digio GST reply not understood. Fields: ${[...names].slice(0, 60).join(',')}`);
+  }
+  if (answered && answered !== gstin) throw kycError('Digio GST reply is for another number');
+  const address = asText(findValue(d, ['principalplaceofbusinessaddress', 'principaladdress', 'principalplaceofbusiness', 'pradr', 'address', 'adr']));
+  return {
+    gstin,
+    tradeName,
+    legalName,
+    address: address ? address.slice(0, 300) : null,
+    constitution: asText(findValue(d, ['constitutionofbusiness', 'constitution', 'ctb'])) || null,
+    status,
+    pan: gstin.slice(2, 12),
+  };
+}
+
+async function callGst(payload, ctx, cfg) {
+  const gstin = String(payload?.gstin || '').toUpperCase();
+  const notFound = () => kycReject('GSTIN_NOT_FOUND', 'No details came back for this GSTIN. Check the number, or try again in a few minutes.');
+  const d = await postKyc('gst.verify', '/v3/client/kyc/fetch_id_data/GST', { id_no: gstin, unique_request_id: makeUuid() }, ctx, cfg, notFound);
+  return { ok: true, vendor: VENDOR, vendorRef: null, data: readGst(d, gstin) };
+}
+
+/** Live face check (one photo) and face match (two photos). Digio's UNKNOWN counts as not passed, as its docs advise. */
+async function callFace(service, payload, ctx, cfg) {
+  const isMatch = service === 'face.match';
+  const form = new FormData();
+  const add = (name, base64) => {
+    const data = Buffer.from(String(base64 || ''), 'base64');
+    const png = data[0] === 0x89;
+    if (data.length < 100) throw kycError('Photo for the face check is missing');
+    form.append(name, new Blob([data], { type: png ? 'image/png' : 'image/jpeg' }), `${name}.${png ? 'png' : 'jpg'}`);
+  };
+  add(isMatch ? 'file1' : 'image', payload?.imageBase64);
+  if (isMatch) {
+    add('file2', payload?.referenceBase64);
+    form.append('minimum_match', String(cfg.FACE_MATCH_MIN_SCORE ?? 70));
+  }
+  form.append('unique_request_id', makeUuid());
+  const d = await postKyc(service, isMatch ? '/v3/client/kyc/facematch' : '/v3/client/kyc/analyze/file/liveness', form, ctx, cfg);
+  const result = String(d?.result || '').toUpperCase();
+  const number = Number(d?.score);
+  if (!['PASS', 'FAIL', 'UNKNOWN'].includes(result) || d?.score === null || !Number.isFinite(number)) {
+    throw kycError(`Digio ${service} reply not understood. Fields: ${fieldNames(d)}`);
+  }
+  const score = Math.round(number > 0 && number <= 1 ? number * 100 : number);
+  const pass = result === 'PASS';
+  return {
+    ok: true,
+    vendor: VENDOR,
+    vendorRef: null,
+    data: isMatch ? { faceScore: score, matched: pass && score >= Number(cfg.FACE_MATCH_MIN_SCORE ?? 70) } : { livenessScore: score, passed: pass },
+  };
+}
+
 // Digio's bank error codes that mean the account or IFSC itself is the problem. Every other code is the bank or the network.
 const BAD_ACCOUNT_CODES = new Set(['52', '56', '92', 'M1', 'MJ', 'MS', 'ERR08', 'ERR09', 'P2AM1', 'P2A92']);
 const UNUSABLE_ACCOUNT_CODES = new Set(['57', '84', 'M3', 'M4', 'M5', 'M7']); // closed, frozen, NRE or not allowed
@@ -415,6 +546,9 @@ export async function callDigio(service, payload, ctx = {}) {
     if (service === 'business.verify') return callUdyam(payload, ctx, cfg);
     if (service === 'bank.verify') return callBank(payload, ctx, cfg);
     if (service.startsWith('agreement.')) return callAgreement(service, payload, ctx, cfg);
+    if (service === 'pan.verify') return callPan(payload, ctx, cfg);
+    if (service === 'gst.verify') return callGst(payload, ctx, cfg);
+    if (service === 'face.match' || service === 'liveness.check') return callFace(service, payload, ctx, cfg);
     // Digio's other KYC replies are not mapped to our format yet. Fail instead of passing an unread reply.
     throw new VendorError('Digio is not ready for real KYC calls', {
       errorClass: ERROR_CLASS.TECHNICAL,

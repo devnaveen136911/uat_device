@@ -49,6 +49,15 @@ export function getServiceMode(service, cfg = env) {
   return (own || cfg.VENDOR_MODE) === 'real' ? 'real' : 'fake';
 }
 
+const CHOICE_GROUPS = ['PAN', 'GST', 'FACE', 'LIVENESS'];
+
+/** The one vendor set for this check in real mode (PAN_VENDOR, GST_VENDOR, FACE_VENDOR, LIVENESS_VENDOR), or null for the normal order. */
+export function getChosenVendor(service, cfg = env) {
+  const group = SERVICE_GROUP[service];
+  if (!CHOICE_GROUPS.includes(group) || getServiceMode(service, cfg) !== 'real') return null;
+  return cfg[`${group}_VENDOR`] || null;
+}
+
 /**
  * What stops this vendor from doing this KYC service for real: setting names, or a short reason.
  * An empty list means it is ready. Services outside this file always return an empty list.
@@ -58,10 +67,10 @@ export function getMissingConfig(vendor, service, cfg = env) {
   if (vendor === 'gridlines' && GRIDLINES_REQUIRED[service]) {
     return GRIDLINES_REQUIRED[service].filter((name) => !String(cfg[name] || '').trim());
   }
-  if (vendor === 'digio' && (service.startsWith('digilocker.') || service.startsWith('agreement.') || service === 'business.verify' || service === 'bank.verify')) {
+  if (vendor === 'digio' && (service.startsWith('digilocker.') || service.startsWith('agreement.') || service === 'business.verify' || service === 'bank.verify' || getChosenVendor(service, cfg) === 'digio')) {
     return ['DIGIO_BASE_URL', 'DIGIO_CLIENT_ID', 'DIGIO_CLIENT_SECRET'].filter((name) => !String(cfg[name] || '').trim());
   }
-  // Digio's other replies are not mapped to our format yet, so using them could pass a check without a result.
+  // Digio does PAN, GST, face match and liveness only when chosen in the settings. Aadhaar OTP and the map address are not mapped.
   return [`${vendor} is not ready for real ${service}`];
 }
 

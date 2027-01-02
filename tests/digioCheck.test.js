@@ -1,3 +1,6 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { runDigioCheck } from '../src/scripts/digioCheck.js';
 
@@ -94,6 +97,36 @@ describe('digio:check', () => {
     expect(nach.text + upi.text).not.toMatch(/TSE0|SBIN|123456789012|SECRET|c@d/i);
     for (const bad of [['nach', 'c@d.in'], ['nach', 'c@d.in', '12', 'SBIN0001234'], ['upi', 'wrong']]) expect((await run(bad, { cfg })).fetchFn).not.toHaveBeenCalled();
     expect((await run(['upi', 'c@d.in'])).text).toContain('CONFIG_MISSING: DIGIO_UPI_CONFIG_ID');
+  });
+
+  it('checks PAN match and GST and shows only short answers', async () => {
+    const pan = await run(['pan', 'ABCDE1234F', 'Test User', '31/01/1990'], { fetchFn: answer({ status: 'VALID', name_as_per_pan_match: 'Y', date_of_birth_match: 'SECRET' }) });
+    expect(pan.text).toContain('Status: VALID, name match: Y, date of birth match: other');
+    expect(pan.text).not.toContain('SECRET');
+    const gst = await run(['gst', '24abcde1234f1z5'], { fetchFn: answer({ status: 'Active', legal_name: 'SECRET SHOP' }) });
+    expect(gst.fetchFn.mock.calls[0][0]).toBe('https://sandbox.example/v3/client/kyc/fetch_id_data/GST');
+    expect(gst.text).toContain('legal_name (text)');
+    expect(gst.text).not.toMatch(/SECRET|ABCDE/i);
+    expect((await run(['gst', '123'])).fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('sends photo files for liveness and face match, and refuses other files', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dg-'));
+    const jpg = path.join(dir, 'a.jpg');
+    const txt = path.join(dir, 'a.txt');
+    await fs.writeFile(jpg, Buffer.from([0xff, 0xd8, 0xff, 1]));
+    await fs.writeFile(txt, 'hello');
+    const live = await run(['liveness', jpg], { fetchFn: answer({ result: 'PASS', score: 91.5 }) });
+    const [url, init] = live.fetchFn.mock.calls[0];
+    expect(url).toBe('https://sandbox.example/v3/client/kyc/analyze/file/liveness');
+    expect(init.headers['Content-Type']).toBeUndefined();
+    expect(init.body.get('image').size).toBe(4);
+    expect(live.text).toContain('Result: PASS, score: 91.5');
+    const face = await run(['face', jpg, jpg], { fetchFn: answer({ result: 'FAIL', score: 12 }) });
+    expect(face.fetchFn.mock.calls[0][0]).toBe('https://sandbox.example/v3/client/kyc/facematch');
+    expect([...face.fetchFn.mock.calls[0][1].body.keys()]).toEqual(['file1', 'file2', 'unique_request_id']);
+    for (const bad of [['liveness', txt], ['liveness', path.join(dir, 'none.jpg')], ['face', jpg]]) expect((await run(bad)).fetchFn).not.toHaveBeenCalled();
+    await fs.rm(dir, { recursive: true });
   });
 
   it('makes no call without settings, for the live address, or for wrong input', async () => {
