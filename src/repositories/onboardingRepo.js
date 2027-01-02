@@ -341,6 +341,19 @@ export async function getEsignSession(esignSessionId) {
   return res.recordset[0] || null;
 }
 
+/** The retailer's latest signed agreement, or null. */
+export async function getSignedAgreementSession(retailerId) {
+  const res = await query(
+    `SELECT TOP 1 e.esign_session_id
+     FROM dbo.esign_session e
+     JOIN dbo.onboarding_application a ON e.owner_ref = CAST(a.draft_id AS VARCHAR(64))
+     WHERE a.retailer_id = @retailerId AND e.owner_type = 'ONBOARDING' AND e.status = 'SIGNED'
+     ORDER BY e.signed_at DESC`,
+    { retailerId: [sql.Int, retailerId] },
+  );
+  return res.recordset[0] || null;
+}
+
 export async function markAgreementSigned({ esignSessionId, refId, retailerCode }) {
   return withTransaction(async (tx) => {
     await query(

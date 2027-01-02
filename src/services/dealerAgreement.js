@@ -78,3 +78,14 @@ export async function saveSignedAgreement({ esignSessionId, pdf }) {
   await fs.writeFile(file, pdf);
   return file;
 }
+
+/** The signed copy, or null when there is none (practice mode signs no real document). */
+export async function readSignedAgreement(esignSessionId) {
+  if (!/^es_[a-f0-9-]{36}$/.test(String(esignSessionId))) return null;
+  try {
+    return await fs.readFile(path.join(env.UPLOAD_DIR, 'agreements', `${esignSessionId}.pdf`));
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
